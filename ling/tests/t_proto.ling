@@ -1,0 +1,115 @@
+# t_proto.ling — vault, contact code and sealed-envelope round trips.
+#   ling run --interp ling/tests/t_proto.ling
+
+use "../core/params.ling"
+use "../core/identity.ling"
+use "../core/proto.ling"
+
+fn check(name, cond) {
+    if cond {
+        print("PASS " + name)
+        st_add("passed", 1)
+    } else {
+        print("FAIL " + name)
+        st_add("failed", 1)
+    }
+    return cond
+}
+
+fn is_bad(r) {
+    return match r {
+        ok(v) => false,
+        bad(e) => true,
+    }
+}
+
+fn unwrap_or(r, d) {
+    return match r {
+        ok(v) => v,
+        bad(e) => d,
+    }
+}
+
+fn flip_at(h, i) {
+    bind c = substr(h, i, 1)
+    bind f = if c == "0" { "1" } else { "0" }
+    return substr(h, 0, i) + f + substr(h, i + 1, str_len(h) - i - 1)
+}
+
+bind run = do {
+    bind ma = lw_random(32)
+    bind mb = lw_random(32)
+
+    # vault
+    bind path = "t_vault.tmp"
+    if file_exists(path) { remove_file(path) }
+    check("vault save", !is_bad(vault_save(path, "correct horse", ma, 64, 1)))
+    check("vault open", unwrap_or(vault_open(path, "correct horse"), "") == ma)
+    check("vault wrong password", is_bad(vault_open(path, "wrong")))
+    remove_file(path)
+
+    # Alice
+    check("load alice", id_load(ma))
+    bind a_id = id_pk()
+    bind a_kem = id_kem_pk()
+    bind a_code = code_make("alice")
+    check("pk sizes", hex_len(a_id) == ID_PK_LEN && hex_len(a_kem) == KEM_PK_LEN)
+    check("fingerprint shape", str_len(id_fingerprint()) == 19)
+
+    # Bob
+    check("load bob", id_load(mb))
+    bind b_id = id_pk()
+    bind b_kem = id_kem_pk()
+    bind b_code = code_make("bob")
+    check("distinct identities", a_id != b_id)
+
+    bind pa = unwrap_or(code_parse(a_code), [])
+    check("code parse alice", len(pa) == 3 && list_get(pa, 0) == "alice" && list_get(pa, 1) == a_id && list_get(pa, 2) == a_kem)
+    check("code parse upper-case", !is_bad(code_parse(str_upper(a_code))))
+    check("code parse junk", is_bad(code_parse("hello")))
+    check("code parse truncated", is_bad(code_parse(substr(a_code, 0, 200))))
+
+    # Alice -> Bob
+    check("load alice again", id_load(ma))
+    bind mid = pr_new_id()
+    bind ts = 1760000000
+    bind env = unwrap_or(pr_seal(T_TEXT, ts, mid, pr_text_body("héllo 灵 bob"), b_id, b_kem), "")
+    check("seal", env != "")
+    check("not for alice", !pr_for_me(env))
+
+    check("load bob again", id_load(mb))
+    check("for bob", pr_for_me(env))
+    bind op = unwrap_or(pr_open(env), [])
+    check("open", len(op) == 6)
+    check("type", list_get(op, 0) == T_TEXT)
+    check("sender is alice", list_get(op, 1) == a_id)
+    check("ts", list_get(op, 2) == ts)
+    check("msg id", list_get(op, 3) == mid)
+    check("text", pr_body_text(list_get(op, 4)) == "héllo 灵 bob")
+    check("signature verifies", pr_verify(op))
+
+    # tampering
+    check("flipped ciphertext rejected", is_bad(pr_open(flip_at(env, hex_len(env) * 2 - 40))))
+    check("flipped tag rejected", is_bad(pr_open(flip_at(env, 3))))
+    check("flipped kem ct rejected", is_bad(pr_open(flip_at(env, 200))))
+
+    # hostile input must come back as bad/false, never raise
+    check("empty envelope not for me", !pr_for_me(""))
+    check("short envelope not for me", !pr_for_me("00"))
+    check("short envelope rejected", is_bad(pr_open("deadbeef")))
+    check("garbage envelope with right tag rejected", is_bad(pr_open(id_tag(id_kem_pk()) + str_repeat("ab", 2000))))
+
+    # an envelope for Bob is useless to Carol
+    check("load carol", id_load(lw_random(32)))
+    check("carol can't open", is_bad(pr_open(env)))
+
+    # signature binds the recipient: re-sealing Alice's signed body to Carol under Bob's fid fails
+    check("load alice 3", id_load(ma))
+    bind to_carol = unwrap_or(pr_seal(T_TEXT, ts, mid, pr_text_body("x"), b_id, b_kem), "")
+    check("load bob 3", id_load(mb))
+    bind op2 = unwrap_or(pr_open(to_carol), [])
+    check("forged field fails verify", !pr_verify([T_TEXT, list_get(op2, 1), ts, mid, pr_text_body("tampered"), list_get(op2, 5)]))
+
+    println("passed ", st_get("passed", 0), ", failed ", st_get("failed", 0))
+    if st_get("failed", 0) > 0 { println("FAIL t_proto") } else { println("PASS t_proto") }
+}

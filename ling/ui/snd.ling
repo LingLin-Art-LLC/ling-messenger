@@ -1,0 +1,101 @@
+# snd.ling — soft notification chimes and the preferences that mute them.
+#
+# Two chimes, both quiet two-note sine tones: "msg" (a friend wrote) and "online" (a friend came online).
+# Each can be muted on its own; a third switch stops this app announcing that *you* are online.
+# Preferences live in <data>/prefs.txt as one line of 0/1 digits: message sound, online sound, share status.
+
+bind SND_VOL = 0.55
+bind SND_PEAK = 0.07
+bind SND_GAP = 0.6
+
+fn prefs_path() { return st_get("data_dir", ".") + "/prefs.txt" }
+
+fn prefs_load() {
+    st_set("pref_snd_msg", 1)
+    st_set("pref_snd_online", 1)
+    st_set("pref_share", 1)
+    if !file_exists(prefs_path()) { return 0 }
+    bind s = str_trim(read_file(prefs_path()))
+    if str_len(s) < 3 { return 0 }
+    st_set("pref_snd_msg", sel(substr(s, 0, 1) == "0", 0, 1))
+    st_set("pref_snd_online", sel(substr(s, 1, 1) == "0", 0, 1))
+    st_set("pref_share", sel(substr(s, 2, 1) == "0", 0, 1))
+    return 1
+}
+
+fn prefs_save() {
+    bind s = num_str(st_get("pref_snd_msg", 1)) + num_str(st_get("pref_snd_online", 1)) + num_str(st_get("pref_share", 1))
+    write_file(prefs_path(), s)
+    return 0
+}
+
+# Flip a preference by key, save, and return the new value.
+fn pref_flip(key) {
+    bind v = sel(st_get(key, 1) > 0, 0, 1)
+    st_set(key, v)
+    prefs_save()
+    return v
+}
+
+# Schedule one note: slot 0..3, starts `after` seconds from `t`.
+fn snd_note(slot, t, after, freq, dur) {
+    st_set("sn_t" + num_str(slot), t + after)
+    st_set("sn_f" + num_str(slot), freq)
+    st_set("sn_d" + num_str(slot), dur)
+    return 0
+}
+
+# Play a chime ("msg" or "online") unless it is muted or just played.
+fn snd_play(which, t) {
+    if which == "msg" && st_get("pref_snd_msg", 1) < 1 { return false }
+    if which == "online" && st_get("pref_snd_online", 1) < 1 { return false }
+    if t - st_get("sn_last_" + which, 0 - 10) < SND_GAP { return false }
+    st_set("sn_last_" + which, t)
+    if !st_get("sn_init", 0) {
+        audio_volume(SND_VOL)
+        audio_listener(1.0, 0.0, 1.0, 0.0)
+        st_set("sn_init", 1)
+    }
+    if which == "msg" {
+        snd_note(0, t, 0.0, 659.25, 0.42)
+        snd_note(1, t, 0.14, 880.0, 0.55)
+    } else {
+        snd_note(2, t, 0.0, 392.0, 0.42)
+        snd_note(3, t, 0.14, 523.25, 0.55)
+    }
+    st_set("sn_live", 1)
+    return true
+}
+
+fn snd_busy() { return st_get("sn_live", 0) > 0 }
+
+# Drive the envelopes; call once per frame. Soft attack, smooth decay, silence afterwards.
+fn snd_tick(t) {
+    if !snd_busy() { return 0 }
+    bind live = 0
+    bind slot = 0
+    while slot < 4 {
+        bind k = num_str(slot)
+        bind t0 = st_get("sn_t" + k, 0 - 1)
+        if t0 >= 0 {
+            bind dur = st_get("sn_d" + k, 0.4)
+            bind dt = t - t0
+            if dt >= dur {
+                audio_tone(slot, 0.0, 0.0, 1.0, 8.0, st_get("sn_f" + k, 440.0), 0.0, 0.0, 0.0)
+                st_set("sn_t" + k, 0 - 1)
+            } else {
+                bind live = 1
+                bind amp = 0.0
+                if dt >= 0 {
+                    bind att = clampf(dt / 0.03, 0.0, 1.0)
+                    bind rest = 1.0 - dt / dur
+                    bind amp = SND_PEAK * att * rest * rest
+                }
+                audio_tone(slot, 0.0, 0.0, 1.0, 8.0, st_get("sn_f" + k, 440.0), amp, 0.0, 0.0)
+            }
+        }
+        bind slot = slot + 1
+    }
+    if live == 0 { st_set("sn_live", 0) }
+    return live
+}

@@ -1,0 +1,186 @@
+# Ling Messenger — private peer-to-peer chat, written in Ling.
+#
+#   lingfu run                        (from the repo root)
+#   ling run ling/main.ling
+#   options: --data-dir <dir>   --listen <ip:port | none>   --peer <ip:port> (repeatable)
+#            --proxy <ip:port>  (SOCKS5, e.g. Tor 127.0.0.1:9050; makes the node outbound-only)
+#            --fast-kdf (cheap Argon2, only with an explicit --data-dir; for testing)
+#   shots:   --demo [--screen main|choose|create|words|restore|unlock|add|peer] --screenshot out.png [--frames N]
+#
+# Cryptography is the ling-wallet stack: ML-DSA-87 identity, hybrid X25519 + ML-KEM-1024 sessions,
+# XChaCha20-Poly1305 sealing, Argon2id vault, LWP-1 transport. See ../README.md.
+
+use "ui/app.ling"
+
+# Every value following `name` on the command line (repeatable flags).
+fn arg_list(name) {
+    bind args = get_args()
+    bind out = []
+    bind i = 0
+    while i + 1 < len(args) {
+        if list_get(args, i) == name { bind out = list_push(out, list_get(args, i + 1)) }
+        bind i = i + 1
+    }
+    return out
+}
+
+fn default_data_dir() {
+    bind appdata = env_get("APPDATA", "")
+    if appdata != "" { return appdata + "/LingMessenger" }
+    bind home = env_get("HOME", "")
+    if home != "" { return home + "/.ling-messenger" }
+    return "./lingmessenger-data"
+}
+
+fn set_rate(fps) {
+    if st_get("fps", 0) != fps {
+        set_fps(fps)
+        st_set("fps", fps)
+    }
+}
+
+# Demo identity with a few contacts and a conversation, for screenshots. Nothing here touches a real vault.
+fn demo_friend(name, seed_byte) {
+    bind seed = lw_xof("demo-" + name, [seed_byte], 32)
+    bind kseed = lw_xof("demo-kem-" + name, [seed_byte], 96)
+    bind ih = match lw_id_keypair(seed) { ok(h) => h, bad(e) => "" }
+    bind kh = match lw_kem_keypair(kseed) { ok(h) => h, bad(e) => "" }
+    bind pk = lw_id_public(ih)
+    bind kpk = lw_kem_public(kh)
+    lw_key_drop(ih)
+    lw_key_drop(kh)
+    return match fr_add(name, pk, kpk, 1793000000) {
+        ok(i) => i,
+        bad(e) => 0 - 1,
+    }
+}
+
+fn demo_msg(fi, dir, ts, state, text) {
+    msg_add(fr_field(fi, FR_FID), dir, ts, lw_random(8), state, text)
+}
+
+fn demo_setup(screen_name) {
+    st_set("data_dir", ".demo")
+    make_dir(".demo")
+    id_load(lw_xof("demo-me", ["00"], 32))
+    sto_reset()
+    me_name_set("Ling")
+    bind t = 1793245000
+    bind a = demo_friend("Sanny", "01")
+    bind b = demo_friend("Kai", "02")
+    bind c = demo_friend("Mira", "03")
+    bind d = demo_friend("Orbit", "04")
+    demo_msg(a, 0, t, 2, "hey, did the new build make it onto the pi?")
+    demo_msg(a, 1, t + 40, 2, "yes! flashed it this morning. the pi 5 runs it great")
+    demo_msg(a, 1, t + 52, 2, "unlock takes about a second because of argon2, then everything is instant")
+    demo_msg(a, 0, t + 400, 2, "nice. is the safety number the same on your side? mine says 41872 09315 66120 …")
+    demo_msg(a, 1, t + 431, 2, "checking… yes, matches. marking you verified")
+    demo_msg(a, 0, t + 440, 2, "perfect. no servers, no accounts, and a post-quantum handshake underneath")
+    demo_msg(a, 1, t + 470, 1, "sending you the lan address now")
+    demo_msg(a, 1, t + 472, 0, "192.168.1.20:4848")
+    demo_msg(b, 0, t - 3600, 2, "are we still on for friday?")
+    demo_msg(c, 1, t - 7200, 2, "thanks again for the recipe 灵")
+    fr_set_field(a, FR_VERIFIED, 1)
+    fr_set_field(b, FR_UNREAD, 3)
+    fr_set_field(a, FR_LAST, t + 472)
+    fr_set_field(b, FR_LAST, t - 3600)
+    fr_set_field(c, FR_LAST, t - 7200)
+    st_set("seen_at:" + fr_field(a, FR_FID), net_wall())
+    st_set("seen_at:" + fr_field(c, FR_FID), net_wall())
+    st_set("screen", "main")
+    if screen_name == "main" || screen_name == "add" || screen_name == "peer" {
+        st_set("open_fid", fr_field(a, FR_FID))
+        fr_set_field(a, FR_UNREAD, 0)
+    }
+    if screen_name == "add" || screen_name == "peer" { modal_open(screen_name) }
+    if screen_name == "home" { st_set("open_fid", "") }
+    if screen_name == "choose" || screen_name == "create" || screen_name == "restore" || screen_name == "unlock" { st_set("screen", screen_name) }
+    if screen_name == "words" {
+        st_set("screen", "words")
+        st_set("ob_words", lw_mnemonic_from(lw_xof("demo-me", ["00"], 32)))
+    }
+    if screen_name == "create" {
+        tf_set("ob_name", "Ling")
+        tf_set("ob_pw", "correct horse battery 42")
+    }
+}
+
+bind start = do {
+    bind shot_out = cli_arg("screenshot", "")
+    bind shot_name = cli_arg("screen", "main")
+    bind shot_frames = to_number(cli_arg("frames", "12"))
+    bind demo = index_of(get_args(), "--demo") >= 0 || shot_out != ""
+
+    bind data_dir = cli_arg("data-dir", default_data_dir())
+    bind listen = cli_arg("listen", "0.0.0.0:" + num_str(LM_PORT))
+    if listen == "none" { bind listen = "" }
+    st_set("listen", listen)
+    st_set("cli_peers", arg_list("--peer"))
+    st_set("proxy", cli_arg("proxy", ""))
+    bind fast = cli_arg("fast-kdf", "") != "" && cli_arg("data-dir", "") != ""
+    if fast {
+        st_set("kdf_m", 64)
+        st_set("kdf_t", 1)
+    }
+    st_set("data_dir", data_dir)
+    prefs_load()
+
+    open_window(1280, 800, "Ling Messenger", 1)
+    px_flat()
+    if !fonts_load() { println("fonts missing; run from the repo root or the ling/ folder") }
+
+    if demo {
+        demo_setup(shot_name)
+        st_set("shot", sel(shot_out != "", 1, 0))
+    } else {
+        make_dir(data_dir)
+        st_set("screen", sel(vault_exists(vault_path()), "unlock", "choose"))
+    }
+    st_set("autofocus", 1)
+    st_set("activity_t", 0)
+
+    bind t0 = time_now()
+    bind frame = 0
+    bind last_draw = 0 - 10
+    bind running = true
+    set_rate(60)
+    while window_is_open() && running {
+        bind t = time_now()
+        bind input = u_begin(t)
+        bind got = 0
+        if screen() == "main" && !demo { bind got = net_pump() }
+        if st_get("ev_msg", 0) > 0 {
+            st_set("ev_msg", 0)
+            snd_play("msg", t)
+        }
+        if st_get("ev_online", 0) > 0 {
+            st_set("ev_online", 0)
+            snd_play("online", t)
+        }
+        snd_tick(t)
+        bind redraw = input || got > 0 || toast_live() || t - last_draw > 0.5 || shot_out != "" || job_busy() || akey_busy() || screen() != "main"
+        if redraw {
+            app_frame()
+            u_end()
+            bind last_draw = t
+        }
+        if screen() == "main" { sto_flush() }
+        if shot_out != "" || input || job_busy() || akey_busy() || snd_busy() || focus_get() != "" {
+            set_rate(60)
+        } else {
+            set_rate(15)
+        }
+        present()
+        bind frame = frame + 1
+        if shot_out != "" && frame >= shot_frames && t - t0 >= 1.2 {
+            bind path = screenshot(shot_name)
+            if file_exists(shot_out) { remove_file(shot_out) }
+            rename_file(path, shot_out)
+            println("saved ", shot_out)
+            bind running = false
+        }
+    }
+    if screen() == "main" && !demo { sto_flush() }
+    net_stop()
+    id_drop()
+}

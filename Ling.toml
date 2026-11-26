@@ -1,0 +1,37 @@
+# Ling Messenger: private peer-to-peer chat, written in Ling (Discord-style layout, LingStationX theme).
+# Run it with `lingfu run` (or `ling run ling/main.ling`); flags are passed through to ling/main.ling:
+#   --data-dir <dir>  --listen <ip:port|none>  --peer <ip:port>  (--demo / --screenshot for screenshots).
+# Headless tests: `ling run --interp ling/tests/t_proto.ling` and `ling/tests/t_e2e.ling`.
+
+[spirit]
+name = "ling-messenger-app"
+kind = "ui"
+version = "0.3.0"
+entry = "ling/main.ling"
+description = "Ling Messenger: end-to-end encrypted, post-quantum peer-to-peer chat"
+keywords = ["messenger", "chat", "e2ee", "post-quantum", "p2p", "ling"]
+homepage = "https://ling-lang.org"
+license = "LicenseRef-Ling-Harmony-1.0"
+# Desktop builds get the portable launcher: the exe runs ling/main.ling from the folder next to it
+# (the modules `use` each other by relative path, so the ling/ folder is copied whole by `includes`).
+portable = "ling"
+# pack = true embeds the ling/ sources and assets inside the exe, so the build is one self-contained file.
+pack = true
+# Platforms a bare `ling build .` produces: win is the portable desktop build; lingos-rpi is a LingOS
+# userland .elf for the Raspberry Pi 5 (aarch64); lingos is the x86-64 image of the same.
+targets = ["win", "lingos-rpi"]
+# kept on ONE line, which is what `ling build` reads
+includes = ["ling/*.ling", "ling/core/*.ling", "ling/ui/*.ling", "ling/assets/fonts/*", "ling/assets/*.lmseeds"]
+
+[author]
+ling-lin = { email = "taellinglin@gmail.com" }
+
+[realm]
+language = "en"
+level    = "铁"
+source   = "ling"
+
+[root]
+core = { version = "2030.1", language = "en" }
+
+[depends]

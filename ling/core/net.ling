@@ -1,0 +1,416 @@
+# net.ling — LWP-1 transport glue: send, receive, relay, acknowledge.
+#
+# Delivery is by flooding: an envelope is broadcast to every connected peer, and a node that is not the
+# addressee forwards it once (de-duplicated by hash). So two machines on a LAN reach each other directly,
+# and a small mesh of friends-of-friends relays traffic it cannot read. Unacknowledged messages are re-sent
+# whenever a peer connects.
+
+use "params.ling"
+use "identity.ling"
+use "proto.ling"
+use "store.ling"
+
+fn net_handle() { return st_get("net", "") }
+fn net_up() { return st_get("net", "") != "" }
+fn net_wall() { return floor(epoch_now()) }
+
+# The signed seed list shipped with the app goes into the data folder when that has none, or an older one.
+fn net_seeds_path() { return st_get("data_dir", ".") + "/seeds.lmseeds" }
+
+fn net_seeds_issued(hex) {
+    if hex == "" { return 0 - 1 }
+    return match p2p_seeds_verify(hex, LM_AUTHORITY_HEX) {
+        ok(info) => net_issued_of(info),
+        bad(e) => 0 - 1,
+    }
+}
+
+fn net_issued_of(info) {
+    if list_get(info, 0) != LM_NETWORK { return 0 - 1 }
+    return list_get(info, 1)
+}
+
+fn net_read(path) {
+    if !file_exists(path) { return "" }
+    return match file_read_hex(path) {
+        ok(v) => v,
+        bad(e) => "",
+    }
+}
+
+fn net_install_seeds() {
+    bind shipped = ""
+    bind cands = ["assets/seeds.lmseeds", "ling/assets/seeds.lmseeds"]
+    bind i = 0
+    while i < len(cands) {
+        if shipped == "" && file_exists(list_get(cands, i)) { bind shipped = list_get(cands, i) }
+        bind i = i + 1
+    }
+    if shipped == "" { return 0 }
+    bind fresh = net_read(shipped)
+    bind fresh_at = net_seeds_issued(fresh)
+    if fresh_at < 0 { return 0 }
+    if net_seeds_issued(net_read(net_seeds_path())) >= fresh_at { return 0 }
+    file_write_hex(net_seeds_path(), fresh)
+    return 1
+}
+
+# The verified seed list in the data folder ("" when there is none or the authority did not sign it).
+fn net_seeds() {
+    bind raw = net_read(net_seeds_path())
+    if net_seeds_issued(raw) < 0 { return "" }
+    return raw
+}
+
+fn net_seed_count() {
+    bind raw = net_seeds()
+    if raw == "" { return 0 }
+    return match p2p_seeds_verify(raw, LM_AUTHORITY_HEX) {
+        ok(info) => len(list_get(info, 2)),
+        bad(e) => 0,
+    }
+}
+
+fn net_peers_path() { return st_get("data_dir", ".") + "/peers.txt" }
+
+fn net_saved_peers() {
+    bind out = []
+    if !file_exists(net_peers_path()) { return out }
+    bind h = match file_read_hex(net_peers_path()) {
+        ok(v) => v,
+        bad(e) => "",
+    }
+    bind t = match hex_text(h) {
+        ok(s) => s,
+        bad(e) => "",
+    }
+    bind ls = str_split(t, "\n")
+    bind i = 0
+    while i < len(ls) {
+        bind a = str_trim(list_get(ls, i))
+        if a != "" { bind out = list_push(out, a) }
+        bind i = i + 1
+    }
+    return out
+}
+
+fn net_save_peers(peers) {
+    file_write_hex(net_peers_path(), text_hex(list_join(peers, "\n")))
+    return 0
+}
+
+# Start (or restart) the transport. `listen` = "ip:port" or "" for outbound-only.
+# → "" on success, else an error message.
+fn net_start(listen, extra_peers) {
+    net_stop()
+    bind peers = net_saved_peers()
+    bind k = 0
+    while k < len(extra_peers) {
+        bind peers = list_push(peers, list_get(extra_peers, k))
+        bind k = k + 1
+    }
+    bind cfg = [["magic_hex", LM_MAGIC], ["network", LM_NETWORK], ["data_dir", st_get("data_dir", ".") + "/net"], ["peers", peers]]
+    # a SOCKS5 proxy (Tor, 127.0.0.1:9050) hides this computer's address from the relay; a listener would
+    # leak it, so a proxied node is outbound-only
+    # the signed seed list: the app dials these relays and checks each one's pinned identity key
+    net_install_seeds()
+    bind seeds = net_seeds()
+    if seeds != "" {
+        bind cfg = list_push(list_push(cfg, ["seeds_hex", seeds]), ["authority_pk_hex", LM_AUTHORITY_HEX])
+    }
+    bind proxy = st_get("proxy", "")
+    bind listen = listen
+    if proxy != "" {
+        bind cfg = list_push(cfg, ["proxy", proxy])
+        bind listen = ""
+    }
+    # the port can be taken by a second instance on this computer: try a few ports, then go outbound-only
+    bind err = ""
+    if listen != "" {
+        bind colon = net_last_colon(listen)
+        bind host = substr(listen, 0, colon)
+        bind port = to_number(substr(listen, colon + 1, str_len(listen) - colon - 1))
+        bind tries = 0
+        bind started = false
+        while tries < 8 && !started {
+            bind addr = host + ":" + num_str(port + tries)
+            bind r = p2p_start(list_push(cfg, ["listen", addr]), "")
+            match r {
+                ok(h) => net_started(h, addr),
+                bad(e) => net_note(e),
+            }
+            bind started = net_up()
+            bind tries = tries + 1
+        }
+        if started { return "" }
+    }
+    bind r2 = p2p_start(cfg, "")
+    return match r2 {
+        ok(h) => net_started(h, ""),
+        bad(e) => e,
+    }
+}
+
+fn net_started(h, addr) {
+    st_set("net", h)
+    st_set("net_addr", addr)
+    st_set("net_peer_list", [])
+    return ""
+}
+
+fn net_note(e) {
+    st_set("net_err", e)
+    return ""
+}
+
+fn net_last_colon(s) {
+    bind at = 0 - 1
+    bind i = 0
+    while i < str_len(s) {
+        if substr(s, i, 1) == ":" { bind at = i }
+        bind i = i + 1
+    }
+    return at
+}
+
+fn net_stop() {
+    if net_up() { p2p_shutdown(net_handle()) }
+    st_set("net", "")
+    st_set("net_addr", "")
+    st_set("net_peer_list", [])
+    return 0
+}
+
+# Add a peer address ("ip:port") and reconnect. → "" or error.
+fn net_add_peer(addr, listen) {
+    bind a = str_trim(addr)
+    if a == "" { return "Enter an address like 192.168.1.20:4848." }
+    if net_last_colon(a) < 1 { return "Use ip:port, for example 192.168.1.20:4848." }
+    bind peers = net_saved_peers()
+    bind have = false
+    bind i = 0
+    while i < len(peers) {
+        if list_get(peers, i) == a { bind have = true }
+        bind i = i + 1
+    }
+    if !have { net_save_peers(list_push(peers, a)) }
+    return net_start(listen, [])
+}
+
+fn net_peer_count() {
+    if !net_up() { return 0 }
+    return len(st_get("net_peer_list", []))
+}
+
+# ── seen-cache ─────────────────────────────────────────────────────────────
+
+fn net_seen(env) {
+    bind h = hex_slice(lw_h256("LM1/seen", [env]), 0, 8)
+    bind seen = st_get("seen", [])
+    bind i = 0
+    while i < len(seen) {
+        if list_get(seen, i) == h { return true }
+        bind i = i + 1
+    }
+    bind seen = list_push(seen, h)
+    if len(seen) > 512 {
+        bind trimmed = []
+        bind j = len(seen) - 384
+        while j < len(seen) {
+            bind trimmed = list_push(trimmed, list_get(seen, j))
+            bind j = j + 1
+        }
+        bind seen = trimmed
+    }
+    st_set("seen", seen)
+    return false
+}
+
+# ── sending ────────────────────────────────────────────────────────────────
+
+fn net_broadcast(env, except_peer, kind) {
+    if !net_up() { return false }
+    return p2p_broadcast(net_handle(), kind, env, except_peer)
+}
+
+# Seal and broadcast one record to friend `fi`. → true when the envelope was built.
+fn net_send_record(fi, ty, ts, mid, body) {
+    bind r = pr_seal(ty, ts, mid, body, fr_field(fi, FR_IDPK), fr_field(fi, FR_KEMPK))
+    return match r {
+        ok(env) => net_out(env, net_kind_of(ty)),
+        bad(e) => false,
+    }
+}
+
+fn net_kind_of(ty) {
+    if ty == T_PRES { return K_PRES }
+    return K_MSG
+}
+
+fn net_out(env, kind) {
+    net_seen(env)
+    net_broadcast(env, 0 - 1, kind)
+    return true
+}
+
+# Queue a text message to friend `fi`, send it, and return its index in the history.
+fn net_send_text(fi, text) {
+    bind t = str_trim(text)
+    if t == "" { return 0 - 1 }
+    bind fid = fr_field(fi, FR_FID)
+    bind ts = net_wall()
+    bind mid = pr_new_id()
+    bind mi = msg_add(fid, 1, ts, mid, 0, substr(t, 0, MAX_TEXT))
+    bind built = net_send_record(fi, T_TEXT, ts, mid, pr_text_body(t))
+    if built && net_peer_count() > 0 { msg_set_state(fid, mid, 1) }
+    fr_set_field(fi, FR_LAST, ts)
+    return mi
+}
+
+# Re-send everything not yet acknowledged (called when a peer connects).
+fn net_resend_pending() {
+    bind ms = msg_all()
+    bind i = 0
+    bind sent = 0
+    while i < len(ms) && sent < 40 {
+        bind m = list_get(ms, i)
+        if list_get(m, M_DIR) == 1 && list_get(m, M_STATE) < 2 {
+            bind fi = fr_index(list_get(m, M_FID))
+            if fi >= 0 {
+                net_send_record(fi, T_TEXT, list_get(m, M_TS), list_get(m, M_MID), pr_text_body(list_get(m, M_TEXT)))
+                msg_set_state(list_get(m, M_FID), list_get(m, M_MID), 1)
+                bind sent = sent + 1
+            }
+        }
+        bind i = i + 1
+    }
+    return sent
+}
+
+# ── receiving ──────────────────────────────────────────────────────────────
+
+# Handle one envelope from `peer`. Returns the index of a newly stored message, or -1.
+fn net_on_envelope(env, peer, kind) {
+    if net_seen(env) { return 0 - 1 }
+    if !pr_for_me(env) {
+        net_broadcast(env, peer, kind)
+        return 0 - 1
+    }
+    bind opened = match pr_open(env) {
+        ok(o) => o,
+        bad(e) => [],
+    }
+    if len(opened) != 6 {
+        p2p_misbehaving(net_handle(), peer, 10, "undecryptable envelope")
+        return 0 - 1
+    }
+    bind fi = fr_index(id_fid(list_get(opened, 1)))
+    if fi < 0 { return 0 - 1 }
+    if !pr_verify(opened) {
+        p2p_misbehaving(net_handle(), peer, 20, "bad signature")
+        return 0 - 1
+    }
+    bind fid = fr_field(fi, FR_FID)
+    bind ty = list_get(opened, 0)
+    bind mid = list_get(opened, 3)
+    if ty == T_PRES {
+        if kind == K_PRES { net_note_online(fi, list_get(opened, 2)) }
+        return 0 - 1
+    }
+    if kind != K_MSG { return 0 - 1 }
+    if ty == T_ACK {
+        bind acked = list_get(opened, 4)
+        if hex_len(acked) == 8 && msg_set_state(fid, acked, 2) { st_set("redraw_msgs", 1) }
+        return 0 - 1
+    }
+    if ty != T_TEXT { return 0 - 1 }
+    # acknowledge even a duplicate: the sender may have missed the first ack
+    net_send_record(fi, T_ACK, net_wall(), pr_new_id(), mid)
+    if msg_find(fid, mid, 0) >= 0 { return 0 - 1 }
+    bind text = pr_body_text(list_get(opened, 4))
+    if text == "" { return 0 - 1 }
+    bind ts = net_wall()
+    bind mi = msg_add(fid, 0, ts, mid, 2, substr(text, 0, MAX_TEXT))
+    fr_set_field(fi, FR_LAST, ts)
+    if st_get("open_fid", "") != fid || st_get("focused", 1) < 1 {
+        fr_set_field(fi, FR_UNREAD, fr_field(fi, FR_UNREAD) + 1)
+    }
+    st_set("new_msg_fi", fi)
+    st_set("ev_msg", 1)
+    return mi
+}
+
+# Drain network events; returns how many messages arrived.
+fn net_pump() {
+    if !net_up() { return 0 }
+    bind arrived = 0
+    bind evs = p2p_poll(net_handle(), 32, 0)
+    bind i = 0
+    while i < len(evs) {
+        bind ev = list_get(evs, i)
+        bind kind = list_get(ev, 0)
+        if kind == "message" {
+            if list_get(ev, 2) == K_MSG || list_get(ev, 2) == K_PRES {
+                bind env = list_get(ev, 3)
+                # a handler that raises on malformed peer data must not stop the app: catch it and penalize the sender
+                match try(net_on_envelope, env, list_get(ev, 1), list_get(ev, 2)) {
+                    ok(mi) => net_arrived(mi),
+                    bad(e) => p2p_misbehaving(net_handle(), list_get(ev, 1), 20, "handler error"),
+                }
+                if st_get("arrived", 0) > 0 { bind arrived = arrived + 1 }
+                st_set("arrived", 0)
+            }
+        } else if kind == "connected" {
+            net_resend_pending()
+            st_set("pres_due", 0)
+        }
+        bind i = i + 1
+    }
+    if len(evs) > 0 || st_get("peer_tick", 0) < u_secs() {
+        st_set("net_peer_list", p2p_peers(net_handle()))
+        st_set("peer_tick", u_secs() + 2)
+    }
+    net_pres_tick()
+    return arrived
+}
+
+# ── presence ───────────────────────────────────────────────────────────────
+
+# Tell every friend we are online (sealed and signed like a message, so only they can read it).
+fn net_pres_tick() {
+    if st_get("pref_share", 1) < 1 || net_peer_count() < 1 { return 0 }
+    if st_get("pres_due", 0) > u_secs() { return 0 }
+    st_set("pres_due", u_secs() + PRES_EVERY)
+    bind i = 0
+    while i < fr_count() {
+        net_send_record(i, T_PRES, net_wall(), pr_new_id(), "01")
+        bind i = i + 1
+    }
+    return i
+}
+
+# A verified heartbeat from friend `fi`. A stale one (a relay may replay old traffic) is ignored.
+fn net_note_online(fi, ts) {
+    bind now = net_wall()
+    if abs(now - ts) > PRES_TTL { return 0 }
+    bind key = "seen_at:" + fr_field(fi, FR_FID)
+    bind was = st_get(key, 0)
+    st_set(key, now)
+    if now - was > PRES_TTL {
+        st_set("ev_online", 1)
+        st_set("online_fi", fi)
+    }
+    return 1
+}
+
+fn net_friend_online(fi) {
+    bind at = st_get("seen_at:" + fr_field(fi, FR_FID), 0)
+    return at > 0 && net_wall() - at <= PRES_TTL
+}
+
+fn net_arrived(mi) {
+    if mi >= 0 { st_set("arrived", 1) }
+    return 0
+}
+
+fn u_secs() { return floor(time_now()) }

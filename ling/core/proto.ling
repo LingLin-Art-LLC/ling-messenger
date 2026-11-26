@@ -1,0 +1,101 @@
+# proto.ling — LM1 envelopes: sealed, signed messages.
+#
+#   envelope = tag(8) | kem_ct(1600) | nonce(24) | aead( plain )         (aad = tag)
+#   plain    = type(1) | sender_id_pk(2592) | ts(8) | msg_id(8) | body_len varint | body | sig(4627)
+#   sig      = ML-DSA-87( H("LM1/msg/sig", [recipient_fid, type, ts, msg_id, body]) )  context "LM1/msg"
+#   key      = H("LM1/msg/key", [kem shared secret])  (fresh KEM encapsulation per envelope)
+#
+# The signature binds the recipient, so an envelope cannot be re-addressed; the receiver accepts a message
+# only from a contact already in its roster (trust-on-add), and a replayed (type, msg_id) is dropped.
+
+use "params.ling"
+use "identity.ling"
+
+fn pr_ctx() { return text_hex("LM1/msg") }
+
+fn pr_sig_input(recipient_fid, ty, ts, mid, body) {
+    return lw_h256("LM1/msg/sig", [recipient_fid, u8_hex(ty), u64le_hex(ts), mid, body])
+}
+
+# Seal `body_hex` for the contact (id_pk, kem_pk). → ok(envelope_hex) / bad(msg)
+fn pr_seal(ty, ts, mid, body_hex, to_id_pk, to_kem_pk) {
+    bind enc = match lw_kem_encaps(to_kem_pk, pr_ctx()) {
+        ok(p) => p,
+        bad(e) => [],
+    }
+    if len(enc) != 2 { return bad("That contact's key is invalid.") }
+    bind ss = list_get(enc, 1)
+    bind key = lw_h256("LM1/msg/key", [ss])
+    bind sig = lw_id_sign(st_get("k_id", ""), "LM1/msg", pr_sig_input(id_fid(to_id_pk), ty, ts, mid, body_hex))
+    bind plain = hex_concat([u8_hex(ty), id_pk(), u64le_hex(ts), mid, varint_hex(hex_len(body_hex)), body_hex, sig])
+    bind tag = id_tag(to_kem_pk)
+    bind nonce = lw_random(24)
+    bind ct = lw_aead_seal(key, nonce, tag, plain)
+    wipe(ss)
+    wipe(key)
+    return ok(hex_concat([tag, list_get(enc, 0), nonce, ct]))
+}
+
+# Is this envelope addressed to our KEM key?
+fn pr_for_me(env) {
+    # `&&` does not short-circuit here, and hex_slice raises on short input: check the length first
+    if hex_len(env) <= 8 + KEM_PK_LEN + 24 + 16 { return false }
+    return hex_slice(env, 0, 8) == id_tag(id_kem_pk())
+}
+
+# Open an envelope addressed to us. → ok([type, sender_id_pk, ts, msg_id, body_hex, sig_hex]) / bad(why)
+# The signature is NOT checked here: pr_verify needs the sender looked up in the roster first.
+fn pr_open(env) {
+    if !pr_for_me(env) { return bad("not for us") }
+    bind ct = hex_slice(env, 8, KEM_PK_LEN)
+    bind nonce = hex_slice(env, 8 + KEM_PK_LEN, 24)
+    bind off = 8 + KEM_PK_LEN + 24
+    bind ss = match lw_kem_decaps(st_get("k_kem", ""), ct, pr_ctx()) {
+        ok(s) => s,
+        bad(e) => "",
+    }
+    if ss == "" { return bad("bad key exchange") }
+    bind key = lw_h256("LM1/msg/key", [ss])
+    wipe(ss)
+    bind opened = lw_aead_open(key, nonce, hex_slice(env, 0, 8), hex_slice(env, off, hex_len(env) - off))
+    wipe(key)
+    bind plain = match opened {
+        ok(p) => p,
+        bad(e) => "",
+    }
+    if hex_len(plain) < 1 + ID_PK_LEN + 16 + 1 + SIG_LEN { return bad("damaged") }
+    bind ty = match hex_u8(plain, 0) {
+        ok(v) => v,
+        bad(e) => 0,
+    }
+    bind sender = hex_slice(plain, 1, ID_PK_LEN)
+    bind ts = match hex_u64le(plain, 1 + ID_PK_LEN) {
+        ok(v) => v,
+        bad(e) => 0,
+    }
+    bind mid = hex_slice(plain, 1 + ID_PK_LEN + 8, 8)
+    bind pos = 1 + ID_PK_LEN + 16
+    bind bl = match hex_varint(plain, pos) {
+        ok(v) => v,
+        bad(e) => [0 - 1, 0],
+    }
+    if list_get(bl, 0) < 0 || list_get(bl, 1) + list_get(bl, 0) + SIG_LEN != hex_len(plain) { return bad("damaged") }
+    bind body = hex_slice(plain, list_get(bl, 1), list_get(bl, 0))
+    bind sig = hex_slice(plain, list_get(bl, 1) + list_get(bl, 0), SIG_LEN)
+    return ok([ty, sender, ts, mid, body, sig])
+}
+
+# Check the sender's signature (the envelope was addressed to us, so the signed recipient is our own fid).
+fn pr_verify(opened) {
+    return lw_id_verify(list_get(opened, 1), "LM1/msg", pr_sig_input(id_fid(id_pk()), list_get(opened, 0), list_get(opened, 2), list_get(opened, 3), list_get(opened, 4)), list_get(opened, 5))
+}
+
+fn pr_new_id() { return lw_random(8) }
+
+fn pr_text_body(text) { return text_hex(substr(text, 0, MAX_TEXT)) }
+fn pr_body_text(body) {
+    return match hex_text(body) {
+        ok(t) => t,
+        bad(e) => "",
+    }
+}

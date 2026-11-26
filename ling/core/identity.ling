@@ -1,0 +1,161 @@
+# identity.ling — the vault (password-wrapped 32-byte master seed) and the keys derived from it.
+#
+# Secret keys exist only as lw_* handles; the only secret on disk is the Argon2id + XChaCha20-Poly1305
+# wrapped master seed. Everything else (identity, KEM key, state-file key) is derived from it, so the
+# 24-word recovery phrase restores the whole identity.
+
+use "params.ling"
+
+fn id_die(r) {
+    return match r {
+        ok(v) => v,
+        bad(e) => "",
+    }
+}
+
+fn id_loaded() { return st_get("k_id", "") != "" }
+
+# On LingOS the hardware RNG is wired to the crypto library only the first time a builtin that draws randomness
+# is called (lw_random, lw_kem_encaps); lw_id_sign does not do that itself and panics with "No entropy sources
+# installed" if it runs first. Drawing one byte up front makes every later signature safe. → false when the
+# platform has no random-number source (nothing here can sign safely then).
+fn rnd_byte() { return lw_random(1) }
+
+fn entropy_prime() {
+    return match try(rnd_byte) {
+        ok(v) => true,
+        bad(e) => false,
+    }
+}
+
+# Derive and hold every key for `master`.
+fn id_load(master) {
+    if entropy_prime() { st_set("rng_ok", 1) } else { st_set("rng_ok", 0) }
+    id_drop()
+    bind id_seed = lw_xof("LM1/derive/identity", [master], 32)
+    bind kem_seed = lw_xof("LM1/derive/kem", [master], 96)
+    bind id_h = id_die(lw_id_keypair(id_seed))
+    bind kem_h = id_die(lw_kem_keypair(kem_seed))
+    wipe(id_seed)
+    wipe(kem_seed)
+    if id_h == "" || kem_h == "" { return false }
+    st_set("k_master", master)
+    st_set("k_id", id_h)
+    st_set("k_kem", kem_h)
+    st_set("k_id_pk", lw_id_public(id_h))
+    st_set("k_kem_pk", lw_kem_public(kem_h))
+    st_set("k_store", lw_xof("LM1/derive/store", [master], 32))
+    return true
+}
+
+fn id_drop() {
+    if st_get("k_id", "") != "" {
+        lw_key_drop(st_get("k_id", ""))
+        lw_key_drop(st_get("k_kem", ""))
+        wipe(st_get("k_master", ""))
+        wipe(st_get("k_store", ""))
+    }
+    st_set("k_id", "")
+    st_set("k_kem", "")
+    st_set("k_master", "")
+    st_set("k_store", "")
+    st_set("k_id_pk", "")
+    st_set("k_kem_pk", "")
+    return 0
+}
+
+fn id_pk() { return st_get("k_id_pk", "") }
+fn id_kem_pk() { return st_get("k_kem_pk", "") }
+fn id_fingerprint() { return lw_id_fingerprint(id_pk()) }
+
+# Stable 32-byte contact id for an identity public key.
+fn id_fid(id_pk_hex) { return lw_h256("LM1/fid", [id_pk_hex]) }
+
+# 8-byte routing tag for a KEM public key (lets a receiver skip envelopes that are not its own).
+fn id_tag(kem_pk_hex) { return hex_slice(lw_h256("LM1/tag", [kem_pk_hex]), 0, 8) }
+
+# ── vault file ────────────────────────────────────────────────────────────
+
+# → ok(()) / bad(msg)
+fn vault_save(path, password, master, m_kib, t_cost) {
+    if hex_len(master) != 32 { return bad("refusing to save a vault without its seed") }
+    bind salt = lw_random(16)
+    bind nonce = lw_random(24)
+    bind key = id_die(lw_password_key(password, salt, m_kib, t_cost, 1))
+    if key == "" { return bad("couldn't derive the vault key") }
+    bind header = hex_concat([VAULT_MAGIC, u32le_hex(m_kib), u32le_hex(t_cost), u32le_hex(1), salt, nonce])
+    bind ct = lw_aead_seal(key, nonce, header, master)
+    wipe(key)
+    return file_write_hex(path, hex_concat([header, ct]))
+}
+
+fn vault_exists(path) { return file_exists(path) }
+
+# → ok(master) / bad(msg)
+fn vault_open(path, password) {
+    bind data = match file_read_hex(path) {
+        ok(v) => v,
+        bad(e) => "",
+    }
+    if hex_len(data) < 56 + 16 { return bad("not a ling-messenger vault") }
+    if hex_slice(data, 0, 4) != VAULT_MAGIC { return bad("not a ling-messenger vault") }
+    bind m_kib = match hex_u32le(data, 4) {
+        ok(v) => v,
+        bad(e) => 0,
+    }
+    bind t_cost = match hex_u32le(data, 8) {
+        ok(v) => v,
+        bad(e) => 0,
+    }
+    bind p_cost = match hex_u32le(data, 12) {
+        ok(v) => v,
+        bad(e) => 0,
+    }
+    if m_kib < 8 || m_kib > 4194304 || t_cost < 1 || t_cost > 64 || p_cost != 1 {
+        return bad("vault has invalid parameters")
+    }
+    bind key = id_die(lw_password_key(password, hex_slice(data, 16, 16), m_kib, t_cost, p_cost))
+    if key == "" { return bad("couldn't derive the vault key") }
+    bind opened = lw_aead_open(key, hex_slice(data, 32, 24), hex_slice(data, 0, 56), hex_slice(data, 56, hex_len(data) - 56))
+    wipe(key)
+    return match opened {
+        ok(p) => ok(p),
+        bad(e) => bad("Wrong password."),
+    }
+}
+
+# ── contact code ──────────────────────────────────────────────────────────
+# "lm1:" + base32( version | id_pk | kem_pk | name ). Compare the fingerprint out of band: that is the
+# whole trust anchor (the same role as a Signal safety number).
+
+fn code_make(name) {
+    bind nm = text_hex(name)
+    return CODE_PREFIX + base32_encode(hex_concat([u8_hex(CODE_VERSION), id_pk(), id_kem_pk(), varint_hex(hex_len(nm)), nm]))
+}
+
+# → ok([name, id_pk, kem_pk]) / bad(msg)
+fn code_parse(code) {
+    bind c = str_lower(str_trim(code))
+    if !str_starts_with(c, CODE_PREFIX) { return bad("That isn't a ling-messenger contact code (it starts with lm1:).") }
+    bind raw = match base32_decode(substr(c, str_len(CODE_PREFIX), str_len(c) - str_len(CODE_PREFIX))) {
+        ok(h) => h,
+        bad(e) => "",
+    }
+    if hex_len(raw) < 1 + ID_PK_LEN + KEM_PK_LEN + 1 { return bad("The contact code is damaged or cut short.") }
+    if hex_slice(raw, 0, 1) != u8_hex(CODE_VERSION) { return bad("Unsupported contact code version.") }
+    bind idpk = hex_slice(raw, 1, ID_PK_LEN)
+    bind kempk = hex_slice(raw, 1 + ID_PK_LEN, KEM_PK_LEN)
+    bind pos = 1 + ID_PK_LEN + KEM_PK_LEN
+    bind nl = match hex_varint(raw, pos) {
+        ok(v) => v,
+        bad(e) => [0 - 1, 0],
+    }
+    if list_get(nl, 0) < 0 || list_get(nl, 0) > 64 || list_get(nl, 1) + list_get(nl, 0) != hex_len(raw) {
+        return bad("The contact code is damaged.")
+    }
+    bind name = match hex_text(hex_slice(raw, list_get(nl, 1), list_get(nl, 0))) {
+        ok(t) => t,
+        bad(e) => "",
+    }
+    return ok([name, idpk, kempk])
+}

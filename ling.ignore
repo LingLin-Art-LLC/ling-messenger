@@ -1,0 +1,17 @@
+# Never packed or published: local state, test scratch, screenshots, build output.
+data/
+.demo/
+.shots/
+.e2e/
+ling/tests/.e2e/
+ling/tests/*.tmp
+cache/
+ling/cache/
+target/
+dist/
+keys/
+*.key
+relay-data/
+lm-relay-data/
+relay_identity*
+relay-data.log

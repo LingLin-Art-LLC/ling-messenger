@@ -1,0 +1,28 @@
+# relay.ling — headless relay for a server (a VPS, or a Pi with a forwarded port).
+#
+#   ling run ling/relay.ling [--listen 0.0.0.0:4848] [--data-dir /srv/lm-relay]
+#
+# Friends who cannot reach each other directly (home routers, NAT) each add this machine under
+# "Connect to a peer" (or start with --peer host:4848). It forwards sealed envelopes and holds the latest few
+# for offline friends; it cannot read them. Open the TCP port in the firewall / router.
+
+use "core/relay.ling"
+
+fn arg_value(name, d) {
+    bind args = get_args()
+    bind i = 0
+    while i + 1 < len(args) {
+        if list_get(args, i) == "--" + name { return list_get(args, i + 1) }
+        bind i = i + 1
+    }
+    return d
+}
+
+bind start = do {
+    bind listen = arg_value("listen", "0.0.0.0:" + num_str(LM_PORT))
+    bind dir = arg_value("data-dir", "./lm-relay-data")
+    println("Ling Messenger relay")
+    println("  data:   ", dir)
+    bind err = relay_main(dir, listen, "", false)
+    if err != "" { println("  error: ", err) }
+}

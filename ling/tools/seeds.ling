@@ -1,0 +1,186 @@
+# seeds.ling — seed-list administration for Ling Messenger.
+#
+#   ling run ling/tools/seeds.ling authority --key keys/seed-authority.key
+#       makes the seed-authority key (a 32-byte secret, once) and prints its PUBLIC key: that goes into
+#       ling/core/params.ling as LM_AUTHORITY_HEX. The key file never leaves your machine: keep it offline.
+#   ling run ling/tools/seeds.ling identity --data-dir D
+#       the identity public key of the relay whose data folder is D (made now if it has none); a seed list pins it
+#   ling run ling/tools/seeds.ling sign --authority keys/seed-authority.key --out ling/assets/seeds.lmseeds
+#                                       host:port=@path/relay_identity.pub [host:port=IDENTITY_HEX ...]
+#       a seed list signed by the authority; host may be a DNS name or an IP, the key inline or as @file
+#   ling run ling/tools/seeds.ling show ling/assets/seeds.lmseeds
+#       what a seed list holds, and whether this build's authority signed it
+#
+# The app copies ling/assets/seeds.lmseeds into its data folder on start when it is newer. Clients accept a
+# list only if the authority signed it, and connect only to a seed whose identity key matches the list, so a
+# network attacker cannot substitute a relay. Losing the authority key means you can no longer update the list.
+
+use "../core/params.ling"
+
+fn after_script() {
+    bind all = get_args()
+    bind i = 0
+    bind at = 0 - 1
+    while i < len(all) {
+        if at < 0 && str_ends_with(list_get(all, i), "seeds.ling") { bind at = i }
+        bind i = i + 1
+    }
+    bind out = []
+    bind j = at + 1
+    while j < len(all) {
+        bind out = list_push(out, list_get(all, j))
+        bind j = j + 1
+    }
+    return out
+}
+
+fn opt(args, name, d) {
+    bind i = 0
+    while i + 1 < len(args) {
+        if list_get(args, i) == "--" + name { return list_get(args, i + 1) }
+        bind i = i + 1
+    }
+    return d
+}
+
+fn read_hex(path) {
+    return match file_read_hex(path) {
+        ok(v) => v,
+        bad(e) => "",
+    }
+}
+
+fn identity_public(seed_hex) {
+    return match lw_id_keypair(seed_hex) {
+        ok(k) => lw_id_public(k),
+        bad(e) => "",
+    }
+}
+
+fn cmd_authority(args) {
+    bind path = opt(args, "key", "")
+    if path == "" {
+        println("authority: --key FILE is required (for example keys/seed-authority.key)")
+        return 1
+    }
+    if file_exists(path) {
+        println("(using the existing key in ", path, ")")
+    } else {
+        make_dir("keys")
+        file_write_hex(path, lw_random(32))
+        println("(made a new authority key in ", path, ": back it up and never share or commit it)")
+    }
+    bind pk = identity_public(read_hex(path))
+    if pk == "" {
+        println("authority: ", path, " is not a 32-byte key")
+        return 1
+    }
+    println(pk)
+    return 0
+}
+
+fn cmd_identity(args) {
+    bind dir = opt(args, "data-dir", "")
+    if dir == "" {
+        println("identity: --data-dir D is required")
+        return 1
+    }
+    make_dir(dir)
+    bind idfile = dir + "/relay_identity.hex"
+    if !file_exists(idfile) {
+        file_write_hex(idfile, lw_random(32))
+        println("(made a new relay identity in ", idfile, ")")
+    }
+    bind pk = identity_public(read_hex(idfile))
+    if pk == "" {
+        println("identity: ", idfile, " is not a 32-byte identity seed")
+        return 1
+    }
+    write_file(dir + "/relay_identity.pub", pk)
+    println(pk)
+    println("(also in ", dir, "/relay_identity.pub; sign with host:port=@", dir, "/relay_identity.pub)")
+    return 0
+}
+
+fn cmd_sign(args) {
+    bind auth_path = opt(args, "authority", "")
+    bind out = opt(args, "out", "")
+    if auth_path == "" || out == "" {
+        println("sign: --authority KEYFILE and --out FILE are required")
+        return 1
+    }
+    bind auth = read_hex(auth_path)
+    if str_len(auth) != 64 {
+        println("sign: ", auth_path, " is not a 32-byte authority key")
+        return 1
+    }
+    # the key must be the one this build trusts, or every client would reject the list
+    if identity_public(auth) != LM_AUTHORITY_HEX {
+        println("sign: that key is not this build's seed authority (core/params.ling LM_AUTHORITY_HEX)")
+        return 1
+    }
+    bind entries = []
+    bind i = 0
+    while i < len(args) {
+        bind a = list_get(args, i)
+        if str_starts_with(a, "--") {
+            bind i = i + 2
+        } else {
+            bind eq = str_find(a, "=")
+            if eq > 0 {
+                bind key = substr(a, eq + 1, str_len(a) - eq - 1)
+                if str_starts_with(key, "@") { bind key = str_trim(read_file(substr(key, 1, str_len(key) - 1))) }
+                bind entries = list_push(entries, [substr(a, 0, eq), key])
+            }
+            bind i = i + 1
+        }
+    }
+    if len(entries) == 0 {
+        println("sign: give at least one host:port=IDENTITY_HEX")
+        return 1
+    }
+    bind list = p2p_seeds_sign(LM_NETWORK, floor(epoch_now()), entries, auth)
+    file_write_hex(out, list)
+    println("signed ", len(entries), " seed(s) into ", out)
+    return cmd_show_file(out)
+}
+
+fn cmd_show_file(path) {
+    bind raw = read_hex(path)
+    return match p2p_seeds_verify(raw, LM_AUTHORITY_HEX) {
+        ok(info) => show_info(info),
+        bad(e) => show_bad(path, e),
+    }
+}
+
+fn show_info(info) {
+    println("network ", list_get(info, 0), ", signed at unix ", list_get(info, 1), ", authority OK")
+    bind seeds = list_get(info, 2)
+    bind i = 0
+    while i < len(seeds) {
+        bind s = list_get(seeds, i)
+        println("  ", list_get(s, 0), "  identity ", substr(list_get(s, 1), 0, 16), "…")
+        bind i = i + 1
+    }
+    return 0
+}
+
+fn show_bad(path, e) {
+    println(path, ": ", e)
+    return 1
+}
+
+bind start = do {
+    bind args = after_script()
+    bind cmd = ""
+    if len(args) > 0 { bind cmd = list_get(args, 0) }
+    bind code = 1
+    if cmd == "authority" { bind code = cmd_authority(args) }
+    if cmd == "identity" { bind code = cmd_identity(args) }
+    if cmd == "sign" { bind code = cmd_sign(args) }
+    if cmd == "show" && len(args) > 1 { bind code = cmd_show_file(list_get(args, 1)) }
+    if cmd != "authority" && cmd != "identity" && cmd != "sign" && cmd != "show" {
+        println("usage: ling run ling/tools/seeds.ling authority|identity|sign|show ...  (see the top of this file)")
+    }
+    if code != 0 { println("failed") }
+}

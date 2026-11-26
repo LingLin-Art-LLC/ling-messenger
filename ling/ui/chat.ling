@@ -1,0 +1,619 @@
+# chat.ling — the main window, laid out like Discord and drawn in the LingStationX line-art theme:
+#
+#   | rail 72 | conversations 248 | chat (header / messages / composer) | contact + network 272 |
+#
+# Black ground, square corners, outline + crosshatch, corner brackets, ROYGBIV accents, tile lettering.
+
+bind RAIL_W = 72
+bind LIST_W = 248
+bind INFO_W = 272
+bind HEAD_H = 56
+bind COMP_H = 76
+bind USER_H = 64
+bind MSG_FONT = 17
+bind MSG_LH = 23
+bind GROUP_GAP = 300
+
+# ── small helpers ─────────────────────────────────────────────────────────
+
+fn pad2(n) {
+    bind s = num_str(floor(n))
+    return sel(str_len(s) < 2, "0" + s, s)
+}
+
+# "HH:MM" (UTC) of a unix time.
+fn clock_of(ts) {
+    bind s = floor(ts) % 86400
+    return pad2(floor(s / 3600)) + ":" + pad2(floor(s / 60) % 60)
+}
+
+# "YYYY-MM-DD" (UTC) of a unix time (civil-from-days).
+fn date_of(ts) {
+    bind z = floor(ts / 86400) + 719468
+    bind era = floor(z / 146097)
+    bind doe = z - era * 146097
+    bind yoe = floor((doe - floor(doe / 1460) + floor(doe / 36524) - floor(doe / 146096)) / 365)
+    bind y = yoe + era * 400
+    bind doy = doe - (365 * yoe + floor(yoe / 4) - floor(yoe / 100))
+    bind mp = floor((5 * doy + 2) / 153)
+    bind d = doy - floor((153 * mp + 2) / 5) + 1
+    bind m = sel(mp < 10, mp + 3, mp - 9)
+    bind yy = sel(m <= 2, y + 1, y)
+    return num_str(yy) + "-" + pad2(m) + "-" + pad2(d)
+}
+
+fn who_col(fid) { return lift(roygbiv(hex_byte(fid, 0) % 7), 0.1) }
+
+fn avatar(x, y, s, fid) { identicon(x, y, s, fid) }
+
+# green "online" pip on an avatar's corner, ringed in the ground colour so it reads on any tile
+fn online_dot(cx, cy) {
+    disc(cx, cy, 7, C_BG_DEEP, 1)
+    disc(cx, cy, 5, C_GREEN, 1)
+}
+
+# Five groups of five digits both sides compute the same way — read it aloud to confirm the contact.
+fn safety_number(fid_a, fid_b) {
+    # order the two ids by their first 48 bits (strings can't be compared with < here)
+    bind a_first = hex_to_number(substr(fid_a, 0, 12)) < hex_to_number(substr(fid_b, 0, 12))
+    bind lo = sel(a_first, fid_a, fid_b)
+    bind hi = sel(a_first, fid_b, fid_a)
+    bind h = lw_h256("LM1/safety", [lo, hi])
+    bind out = []
+    bind i = 0
+    while i < 6 {
+        bind n = hex_to_number(substr(h, i * 4, 4)) % 100000
+        bind s = num_str(n)
+        bind out = list_push(out, str_repeat("0", 5 - str_len(s)) + s)
+        bind i = i + 1
+    }
+    return out
+}
+
+fn open_fid() { return st_get("open_fid", "") }
+
+fn open_chat(fid) {
+    if fid != open_fid() {
+        st_set("open_fid", fid)
+        st_set("chat_scroll", 0)
+        tf_clear("compose")
+        focus_set("compose")
+        st_set("autofocus", 1)
+        bind i = fr_index(fid)
+        if i >= 0 { fr_set_field(i, FR_UNREAD, 0) }
+    }
+}
+
+fn go_home() {
+    st_set("open_fid", "")
+    focus_next_frame()
+}
+
+fn total_unread() {
+    bind n = 0
+    bind i = 0
+    while i < fr_count() {
+        bind n = n + fr_field(i, FR_UNREAD)
+        bind i = i + 1
+    }
+    return n
+}
+
+# ── rail ──────────────────────────────────────────────────────────────────
+
+fn rail_tile(y, active, hot, col) {
+    # active marker bar on the left edge
+    if active { fill(0, y + 8, 4, 32, col) } else if hot { fill(0, y + 18, 4, 12, C_TEXT_DIM) }
+}
+
+fn rail_draw(h) {
+    fill(0, 0, RAIL_W, h, C_BG_DEEP)
+    vline(RAIL_W - 1, 0, h, C_LINE_SOFT, 1)
+
+    # home
+    bind y = 12
+    bind home_hot = u_hover(12, y, 48, 48)
+    rail_tile(y, open_fid() == "", home_hot, C_TEXT_STRONG)
+    fill(12, y, 48, 48, sel(open_fid() == "" || home_hot, C_ROW_ACTIVE, C_PANEL))
+    outline(12, y, 48, 48, sel(open_fid() == "", C_GREEN, C_LINE_SOFT), 1)
+    brackets(11, y - 1, 50, 50, 7, sel(open_fid() == "", lift(C_GREEN, 0.3), C_TEXT_FAINT), 1)
+    tile_word(36 - floor(tile_word_w(10, "LM") / 2), y + 19, 10, "LM", sel(open_fid() == "", C_GREEN, C_TEXT_STRONG), false)
+    u_tip(12, y, 48, 48, "Home")
+    if home_hot && u_pressed() { go_home() }
+    bind un = total_unread()
+    if un > 0 && open_fid() != "" { rail_badge(48, y + 34, un) }
+    bind y = y + 60
+    hline(20, y, 32, C_LINE_SOFT, 1)
+    bind y = y + 12
+
+    # contacts
+    bind clip_h = h - y - 72
+    clip_push(0, y, RAIL_W - 1, clip_h)
+    bind scroll = st_get("rail_scroll", 0)
+    bind total = fr_count() * 60
+    bind scroll = max(0, min(max(0, total - clip_h), scroll + u_scroll_in(0, y, RAIL_W, clip_h)))
+    st_set("rail_scroll", scroll)
+    bind i = 0
+    while i < fr_count() {
+        bind fid = fr_field(i, FR_FID)
+        bind ty = y + i * 60 - scroll
+        bind active = fid == open_fid()
+        bind hot = u_hover(12, ty, 48, 48)
+        rail_tile(ty, active, hot, who_col(fid))
+        avatar(12, ty, 48, fid)
+        if hot { cross(12, ty, 48, 48, who_col(fid), 4, 0.25) }
+        if active { outline(10, ty - 2, 52, 52, who_col(fid), 1) }
+        u_tip(12, ty, 48, 48, fr_field(i, FR_NAME))
+        if hot && u_pressed() { open_chat(fid) }
+        bind un = fr_field(i, FR_UNREAD)
+        if un > 0 { rail_badge(48, ty + 34, un) }
+        bind i = i + 1
+    }
+    clip_pop()
+
+    # add contact
+    bind ay = h - 60
+    hline(20, ay - 10, 32, C_LINE_SOFT, 1)
+    bind hot = u_hover(12, ay, 48, 48)
+    fill_a(12, ay, 48, 48, C_GREEN, sel(hot, 0.18, 0.08))
+    if hot { hatch(14, ay + 2, 44, 44, C_GREEN, true, 3, 0.3) }
+    outline(12, ay, 48, 48, C_GREEN, sel(hot, 1, 0.7))
+    brackets(11, ay - 1, 50, 50, 7, lift(C_GREEN, 0.3), 1)
+    hline(26, ay + 24, 20, lift(C_GREEN, 0.4), 1)
+    vline(36, ay + 14, 21, lift(C_GREEN, 0.4), 1)
+    u_tip(12, ay, 48, 48, "Add a contact")
+    if hot && u_pressed() { modal_open("add") }
+}
+
+fn rail_badge(x, y, n) {
+    bind s = sel(n > 99, "99+", num_str(n))
+    bind w = max(18, round(t_w(F_UI, 13, s)) + 10)
+    fill(x - w + 14, y, w, 18, C_RED)
+    outline(x - w + 14, y, w, 18, C_BG_DEEP, 1)
+    t_center(F_UI, 13, x - w + 14, y, w, 18, s, C_TEXT_STRONG)
+}
+
+# ── conversation list ─────────────────────────────────────────────────────
+
+fn preview_of(fid) {
+    bind m = msg_last(fid)
+    if m == () { return "No messages yet" }
+    bind t = str_replace(list_get(m, M_TEXT), "\n", " ")
+    return sel(list_get(m, M_DIR) == 1, "You: " + t, t)
+}
+
+fn list_draw(x, h) {
+    fill(x, 0, LIST_W, h, C_SIDE)
+    vline(x + LIST_W - 1, 0, h, C_LINE_SOFT, 1)
+    # header
+    tile_word(x + 16, 20, 14, "LING", C_GREEN, false)
+    label(x + 16 + tile_word_w(14, "LING") + 12, 32, "MESSENGER", C_TEXT_DIM)
+    hline(x, HEAD_H - 1, LIST_W - 1, C_LINE_SOFT, 1)
+
+    # "Add" shortcut + section label
+    label(x + 16, HEAD_H + 28, "Direct messages", C_TEXT_FAINT)
+    bind hb = u_hover(x + LIST_W - 40, HEAD_H + 12, 24, 24)
+    outline(x + LIST_W - 40, HEAD_H + 12, 24, 24, sel(hb, C_GREEN, C_LINE_SOFT), 1)
+    hline(x + LIST_W - 34, HEAD_H + 24, 12, sel(hb, C_GREEN, C_TEXT_DIM), 1)
+    vline(x + LIST_W - 28, HEAD_H + 18, 13, sel(hb, C_GREEN, C_TEXT_DIM), 1)
+    u_tip(x + LIST_W - 40, HEAD_H + 12, 24, 24, "Add a contact")
+    if hb && u_pressed() { modal_open("add") }
+
+    bind top = HEAD_H + 48
+    bind ch = h - top - USER_H
+    clip_push(x, top, LIST_W - 1, ch)
+    bind order = list_order()
+    bind scroll = st_get("list_scroll", 0)
+    bind scroll = max(0, min(max(0, len(order) * 56 - ch), scroll + u_scroll_in(x, top, LIST_W, ch)))
+    st_set("list_scroll", scroll)
+    if len(order) == 0 {
+        t_text(F_UI, 16, x + 16, top + 30, "No contacts yet.", C_TEXT_DIM)
+        t_para(F_UI, 15, x + 16, top + 44, LIST_W - 32, 20, "Press + and exchange contact codes with a friend to start a private chat.", C_TEXT_FAINT)
+    }
+    bind k = 0
+    while k < len(order) {
+        bind i = list_get(order, k)
+        bind fid = fr_field(i, FR_FID)
+        bind ry = top + k * 56 - scroll
+        bind active = fid == open_fid()
+        bind hot = u_hover(x + 8, ry, LIST_W - 17, 52)
+        if active {
+            fill(x + 8, ry, LIST_W - 17, 52, C_ROW_ACTIVE)
+            outline(x + 8, ry, LIST_W - 17, 52, who_col(fid), 0.8)
+            fill(x + 8, ry, 3, 52, who_col(fid))
+        } else if hot {
+            fill(x + 8, ry, LIST_W - 17, 52, C_ROW_HOVER)
+        }
+        avatar(x + 18, ry + 8, 36, fid)
+        if net_friend_online(i) { online_dot(x + 18 + 33, ry + 8 + 33) }
+        bind un = fr_field(i, FR_UNREAD)
+        bind nm = t_fit(F_UI, 18, LIST_W - 130, fr_field(i, FR_NAME))
+        t_text(F_UI, 18, x + 66, ry + 22, nm, sel(un > 0 || active, C_TEXT_STRONG, C_TEXT))
+        t_text(F_UI, 14, x + 66, ry + 41, t_fit(F_UI, 14, LIST_W - 130, preview_of(fid)), sel(un > 0, C_TEXT, C_TEXT_FAINT))
+        if un > 0 {
+            bind s = sel(un > 99, "99+", num_str(un))
+            bind bw = max(20, round(t_w(F_UI, 13, s)) + 10)
+            fill(x + LIST_W - 22 - bw, ry + 16, bw, 20, C_RED)
+            t_center(F_UI, 13, x + LIST_W - 22 - bw, ry + 16, bw, 20, s, C_TEXT_STRONG)
+        }
+        if hot && u_pressed() { open_chat(fid) }
+        bind k = k + 1
+    }
+    clip_pop()
+
+    user_panel(x, h)
+}
+
+# Friend indices, most recently active first.
+fn list_order() {
+    bind n = fr_count()
+    bind idx = []
+    bind i = 0
+    while i < n {
+        bind idx = list_push(idx, i)
+        bind i = i + 1
+    }
+    # insertion sort by last activity, descending (contact lists are small)
+    bind a = 1
+    while a < n {
+        bind cur = list_get(idx, a)
+        bind b = a - 1
+        while b >= 0 && fr_field(list_get(idx, b), FR_LAST) < fr_field(cur, FR_LAST) {
+            bind idx = list_set(idx, b + 1, list_get(idx, b))
+            bind b = b - 1
+        }
+        bind idx = list_set(idx, b + 1, cur)
+        bind a = a + 1
+    }
+    return idx
+}
+
+# Bottom-left "you" panel: avatar, name, fingerprint, copy-code and lock.
+fn user_panel(x, h) {
+    bind y = h - USER_H
+    fill(x, y, LIST_W - 1, USER_H, C_BG_DEEP)
+    hline(x, y, LIST_W - 1, C_LINE_SOFT, 1)
+    bind fid = id_fid(id_pk())
+    avatar(x + 14, y + 14, 36, fid)
+    t_text(F_UI, 17, x + 60, y + 29, t_fit(F_UI, 17, 100, me_name()), C_TEXT_STRONG)
+    t_text(F_MONO, 16, x + 60, y + 49, short_fp(), C_TEXT_DIM)
+    bind bx = x + LIST_W - 74
+    if icon_btn(bx, y + 18, "copy", "Copy my contact code", C_BLUE) {
+        clip_copy(code_make(me_name()), "Contact code")
+    }
+    if icon_btn(bx + 34, y + 18, "lock", "Lock", C_ORANGE) { app_lock() }
+}
+
+fn short_fp() { return substr(id_fingerprint(), 0, 9) }
+
+# 28 px square icon button; returns clicked.
+fn icon_btn(x, y, icon, tip, col) {
+    bind hot = u_hover(x, y, 28, 28)
+    if hot { fill_a(x, y, 28, 28, col, 0.14) }
+    outline(x, y, 28, 28, sel(hot, col, C_LINE_SOFT), 1)
+    icon_draw(icon, x + 6, y + 14, sel(hot, lift(col, 0.4), C_TEXT_DIM))
+    u_tip(x, y, 28, 28, tip)
+    return hot && u_pressed()
+}
+
+# ── chat pane ─────────────────────────────────────────────────────────────
+
+fn chat_draw(x, w, h) {
+    fill(x, 0, w, h, C_BG)
+    bind fid = open_fid()
+    bind fi = fr_index(fid)
+    if fi < 0 {
+        home_draw(x, w, h)
+        return ()
+    }
+    bind col = who_col(fid)
+    # header
+    fill(x, 0, w, HEAD_H, C_BG_DEEP)
+    hline(x, HEAD_H - 1, w, C_LINE_SOFT, 1)
+    avatar(x + 16, 10, 36, fid)
+    bind is_on = net_friend_online(fi)
+    if is_on { online_dot(x + 16 + 33, 10 + 33) }
+    t_text(F_HEAD, 17, x + 64, 26, fr_field(fi, FR_NAME), C_TEXT_STRONG)
+    bind verified = fr_field(fi, FR_VERIFIED) > 0
+    bind bx = x + 64
+    if verified {
+        badge(bx, 42, "verified", C_GREEN, true)
+    } else {
+        badge(bx, 42, "unverified", C_YELLOW, false)
+    }
+    bind fp = lw_id_fingerprint(fr_field(fi, FR_IDPK))
+    bind fx = bx + badge_w(sel(verified, "verified", "unverified")) + 14
+    if is_on {
+        badge(fx, 42, "online", C_GREEN, false)
+        bind fx = fx + badge_w("online") + 14
+    }
+    t_text(F_MONO, 17, fx, 47, fp, C_TEXT_DIM)
+    bind lk = x + w - 44
+    icon_draw("lock", lk, 28, C_GREEN)
+    u_tip(lk - 4, 14, 28, 28, "End-to-end encrypted: hybrid X25519 + ML-KEM-1024, signed with ML-DSA-87")
+
+    messages_draw(x, HEAD_H, w, h - HEAD_H - COMP_H, fi)
+    composer_draw(x, h - COMP_H, w, fi)
+}
+
+# Wrapped lines for a message, cached per (message id, width, direction).
+fn wrapped(m, maxw) {
+    bind key = "wrap:" + list_get(m, M_MID) + ":" + num_str(maxw)
+    if st_has(key) > 0 { return st_get(key, []) }
+    bind lines = t_wrap(F_UI, MSG_FONT, list_get(m, M_TEXT), maxw)
+    st_set(key, lines)
+    return lines
+}
+
+fn state_label(s) {
+    if s >= 2 { return "delivered" }
+    if s == 1 { return "sent" }
+    return "queued"
+}
+fn state_col(s) {
+    if s >= 2 { return C_GREEN }
+    if s == 1 { return C_TEXT_DIM }
+    return C_YELLOW
+}
+
+fn messages_draw(x, y, w, h, fi) {
+    bind fid = fr_field(fi, FR_FID)
+    bind all = msg_of(fid)
+    bind n = len(all)
+    bind first = max(0, n - 120)
+    bind textw = w - 96 - 28
+    bind inner = h - 8
+
+    # pass 1: layout. rows are [msg index, group-start, date-break, lines, height]
+    bind rows = []
+    bind total = 12
+    bind prev = ()
+    bind i = first
+    while i < n {
+        bind m = list_get(all, i)
+        bind lines = wrapped(m, textw)
+        # `||` does not short-circuit here, so the first message (no predecessor) is handled apart
+        bind start = true
+        bind brk = true
+        if prev != () {
+            bind start = list_get(prev, M_DIR) != list_get(m, M_DIR) || list_get(m, M_TS) - list_get(prev, M_TS) > GROUP_GAP
+            bind brk = date_of(list_get(prev, M_TS)) != date_of(list_get(m, M_TS))
+        }
+        bind hh = len(lines) * MSG_LH + sel(start, 28, 2) + sel(brk, 34, 0)
+        bind rows = list_push(rows, [i, start, brk, lines, hh])
+        bind total = total + hh
+        bind prev = m
+        bind i = i + 1
+    }
+
+    bind maxs = max(0, total - inner)
+    bind scroll = st_get("chat_scroll", 0)
+    bind scroll = max(0, min(maxs, scroll - u_scroll_in(x, y, w, h) * 1))
+    st_set("chat_scroll", scroll)
+    # a new message while pinned to the bottom keeps the view pinned; scrolled-up stays put
+    bind top = y + inner - total + scroll
+    if total < inner { bind top = y + 4 }
+
+    clip_push(x, y, w, h)
+    if n == 0 {
+        bind mid = y + floor(h / 2)
+        t_center(F_HEAD, 22, x, mid - 40, w, 30, "This is the start of your chat with " + fr_field(fi, FR_NAME), C_TEXT_STRONG)
+        t_center(F_UI, 16, x, mid - 4, w, 22, "Messages are sealed on this computer and can only be opened by " + fr_field(fi, FR_NAME) + ".", C_TEXT_DIM)
+        if fr_field(fi, FR_VERIFIED) < 1 {
+            t_center(F_UI, 16, x, mid + 20, w, 22, "Compare the safety number in the right panel with theirs, then mark them verified.", C_YELLOW)
+        }
+    }
+    bind cy = top + 12
+    bind r = 0
+    while r < len(rows) {
+        bind row = list_get(rows, r)
+        bind m = list_get(all, list_get(row, 0))
+        bind start = list_get(row, 1)
+        bind brk = list_get(row, 2)
+        bind lines = list_get(row, 3)
+        bind hh = list_get(row, 4)
+        if cy + hh > y - 40 && cy < y + h + 40 {
+            bind ty = cy
+            if brk {
+                bind dl = date_of(list_get(m, M_TS)) + " UTC"
+                bind dw = round(t_w(F_UI, 14, dl)) + 24
+                hline(x + 28, ty + 17, w - 56, C_LINE_FAINT, 1)
+                fill(x + floor(w / 2) - floor(dw / 2), ty + 8, dw, 18, C_BG)
+                t_center(F_UI, 14, x + floor(w / 2) - floor(dw / 2), ty + 8, dw, 18, dl, C_TEXT_FAINT)
+                bind ty = ty + 34
+            }
+            bind mine = list_get(m, M_DIR) == 1
+            bind who = sel(mine, id_fid(id_pk()), list_get(m, M_FID))
+            if start {
+                avatar(x + 24, ty + 2, 40, who)
+                bind nm = sel(mine, me_name(), fr_field(fi, FR_NAME))
+                bind nw = round(t_text(F_UI, 18, x + 76, ty + 16, nm, sel(mine, C_GREEN, who_col(list_get(m, M_FID)))))
+                t_text(F_UI, 13, x + 76 + nw + 10, ty + 16, clock_of(list_get(m, M_TS)), C_TEXT_FAINT)
+                if mine {
+                    label(x + 76 + nw + 10 + round(t_w(F_UI, 13, "00:00")) + 12, ty + 16, state_label(list_get(m, M_STATE)), state_col(list_get(m, M_STATE)))
+                }
+                bind ty = ty + 28
+            } else {
+                if u_hover(x, ty, w, len(lines) * MSG_LH) {
+                    fill(x, ty - 1, w, len(lines) * MSG_LH + 2, C_ROW_HOVER)
+                    t_text(F_UI, 12, x + 28, ty + 17, clock_of(list_get(m, M_TS)), C_TEXT_FAINT)
+                }
+                bind ty = ty + 2
+            }
+            bind k = 0
+            while k < len(lines) {
+                t_text(F_UI, MSG_FONT, x + 76, ty + 17 + k * MSG_LH, list_get(lines, k), C_TEXT)
+                bind k = k + 1
+            }
+            # click a message to copy its text
+            if u_hover(x + 70, ty, w - 90, len(lines) * MSG_LH) && u_pressed() && u_ctrl() {
+                clip_copy(list_get(m, M_TEXT), "Message")
+            }
+            # the delivery state of a grouped follow-up is shown at its right edge
+            if !start && mine && list_get(m, M_STATE) < 2 {
+                label_r(x + w - 24, ty + 16, state_label(list_get(m, M_STATE)), state_col(list_get(m, M_STATE)))
+            }
+        }
+        bind cy = cy + hh
+        bind r = r + 1
+    }
+    clip_pop()
+
+    # scrollbar + jump-to-latest
+    if maxs > 0 {
+        bind th = max(30, floor(inner * inner / total))
+        bind tp = y + 4 + floor((maxs - scroll) * (inner - 8 - th) / maxs)
+        fill(x + w - 6, y + 4, 2, inner - 8, C_LINE_FAINT)
+        fill(x + w - 6, tp, 2, th, C_TEXT_FAINT)
+    }
+    if scroll > 80 {
+        bind jx = x + w - 190
+        bind jy = y + h - 40
+        if button(jx, jy, 160, 32, "Jump to latest", C_BLUE, "plain", true, false, "") { st_set("chat_scroll", 0) }
+    }
+}
+
+fn composer_draw(x, y, w, fi) {
+    fill(x, y, w, COMP_H, C_BG)
+    bind fid = fr_field(fi, FR_FID)
+    bind col = who_col(fid)
+    bind fw = w - 48 - 120
+    bind r = field("compose", x + 24, y + 14, fw, 48, "Message @" + fr_field(fi, FR_NAME), col, "msg", 0)
+    bind send_hot = button(x + 24 + fw + 12, y + 14, 96, 48, "Send", C_GREEN, "primary", tf_get("compose") != "", false, "")
+    if (list_get(r, 1) || send_hot) && tf_get("compose") != "" {
+        u_eat("enter")
+        net_send_text(fi, tf_get("compose"))
+        tf_clear("compose")
+        st_set("chat_scroll", 0)
+        focus_set("compose")
+    }
+    if !net_up() || net_peer_count() < 1 {
+        bind msg = sel(net_up(), "Not connected to any peer yet: messages are queued and sent when one connects.", "Offline: messages are queued.")
+        t_text(F_UI, 13, x + 26, y + COMP_H - 4, msg, C_YELLOW)
+    }
+}
+
+# ── home (no conversation open) ───────────────────────────────────────────
+
+fn home_draw(x, w, h) {
+    bind cx = x + 48
+    bind cw = min(640, w - 96)
+    bind y = 64
+    tile_word(cx, y, 26, "HELLO", C_GREEN, false)
+    t_text(F_UI, 22, cx, y + 70, me_name(), C_TEXT_STRONG)
+    t_text(F_UI, 16, cx, y + 96, "Private, end-to-end encrypted, post-quantum chat. No servers, no accounts.", C_TEXT_DIM)
+    bind y = y + 130
+
+    bind pr = panel(cx, y + 12, cw, 150, "YOUR CONTACT", C_BLUE)
+    avatar(list_get(pr, 0), list_get(pr, 1) + 4, 72, id_fid(id_pk()))
+    bind tx = list_get(pr, 0) + 92
+    label(tx, list_get(pr, 1) + 14, "Fingerprint", C_TEXT_FAINT)
+    draw_fingerprint(tx, list_get(pr, 1) + 46, 24, id_fingerprint(), C_TEXT_STRONG)
+    if button(tx, list_get(pr, 1) + 62, 230, 38, "Copy contact code", C_BLUE, "primary", true, false, "copy") {
+        clip_copy(code_make(me_name()), "Contact code")
+    }
+    if button(tx + 242, list_get(pr, 1) + 62, 160, 38, "Add contact", C_GREEN, "plain", true, false, "") { modal_open("add") }
+    bind y = y + 186
+
+    bind sy = y + 12
+    bind sp = panel(cx, sy, cw, 150, "HOW IT WORKS", C_VIOLET)
+    bind ty = list_get(sp, 1) + 4
+    bind steps_t = ["1  Copy your contact code and send it to a friend over a channel you trust.", "2  Paste theirs into Add contact, then compare the fingerprint or safety number by voice.", "3  Add their address under Network if you are not on the same LAN, then say hello."]
+    bind k = 0
+    while k < 3 {
+        bind used = t_para(F_UI, 16, list_get(sp, 0), ty, list_get(sp, 2), 20, list_get(steps_t, k), C_TEXT)
+        bind ty = ty + used + 8
+        bind k = k + 1
+    }
+}
+
+# ── info column ───────────────────────────────────────────────────────────
+
+fn info_draw(x, h) {
+    fill(x, 0, INFO_W, h, C_SIDE)
+    vline(x, 0, h, C_LINE_SOFT, 1)
+    bind fi = fr_index(open_fid())
+    bind y = 20
+    if fi >= 0 {
+        bind fid = fr_field(fi, FR_FID)
+        bind col = who_col(fid)
+        avatar(x + 20, y, 84, fid)
+        t_text(F_HEAD, 18, x + 20, y + 112, t_fit(F_HEAD, 18, INFO_W - 40, fr_field(fi, FR_NAME)), C_TEXT_STRONG)
+        t_text(F_UI, 14, x + 20, y + 132, "Added " + date_of(fr_field(fi, FR_ADDED)), C_TEXT_FAINT)
+        bind y = y + 156
+        label(x + 20, y, "Fingerprint", C_TEXT_FAINT)
+        draw_fingerprint(x + 20, y + 28, 19, lw_id_fingerprint(fr_field(fi, FR_IDPK)), C_TEXT)
+        bind y = y + 52
+        label(x + 20, y, "Safety number", C_TEXT_FAINT)
+        bind sn = safety_number(id_fid(id_pk()), fid)
+        bind k = 0
+        while k < 6 {
+            t_text(F_MONO, 22, x + 20 + (k % 3) * 78, y + 28 + floor(k / 3) * 26, list_get(sn, k), C_TEXT)
+            bind k = k + 1
+        }
+        bind y = y + 84
+        bind verified = fr_field(fi, FR_VERIFIED) > 0
+        if button(x + 20, y, INFO_W - 40, 38, sel(verified, "Verified", "Mark as verified"), sel(verified, C_GREEN, C_YELLOW), sel(verified, "primary", "plain"), true, false, sel(verified, "check", "")) {
+            fr_set_field(fi, FR_VERIFIED, sel(verified, 0, 1))
+        }
+        bind y = y + 48
+        if button(x + 20, y, INFO_W - 40, 34, "Remove contact", C_RED, "plain", true, false, "") { modal_open("remove") }
+        bind y = y + 52
+    } else {
+        t_text(F_HEAD, 16, x + 20, y + 14, "YOU", C_TEXT_STRONG)
+        label(x + 20, y + 46, "Fingerprint", C_TEXT_FAINT)
+        draw_fingerprint(x + 20, y + 74, 19, id_fingerprint(), C_TEXT)
+        bind y = y + 100
+    }
+    hline(x + 16, y, INFO_W - 32, C_LINE_SOFT, 1)
+    network_card(x, y + 16, h)
+}
+
+fn network_card(x, y, h) {
+    label(x + 20, y + 14, "Network", C_TEXT_FAINT)
+    bind up = net_up()
+    bind peers = net_peer_count()
+    bind dc = sel(!up, C_RED, sel(peers > 0, C_GREEN, C_YELLOW))
+    disc(x + 26, y + 36, 5, dc, 1)
+    bind msg = sel(!up, "Offline", sel(peers > 0, num_str(peers) + " peer" + sel(peers == 1, "", "s") + " connected", "Listening, no peers yet"))
+    t_text(F_UI, 16, x + 40, y + 42, msg, C_TEXT)
+    if st_get("net_addr", "") != "" {
+        t_text(F_MONO, 16, x + 20, y + 66, st_get("net_addr", ""), C_TEXT_DIM)
+        u_tip(x + 20, y + 52, INFO_W - 40, 20, "Give this address to a friend on your network")
+    } else if up {
+        t_text(F_UI, 14, x + 20, y + 66, "Outbound only", C_TEXT_FAINT)
+    }
+    if up && net_seed_count() > 0 {
+        bind sc = net_seed_count()
+        badge(x + 20, y + 84, "signed seeds: " + num_str(sc), C_GREEN, false)
+    }
+    if st_get("net_err", "") != "" && !up {
+        t_text(F_UI, 13, x + 20, y + 84, t_fit(F_UI, 13, INFO_W - 40, st_get("net_err", "")), C_RED)
+    }
+    bind by = y + 110
+    if button(x + 20, by, INFO_W - 40, 34, "Add a peer or relay", C_BLUE, "plain", true, false, "in") { modal_open("peer") }
+    hline(x + 16, by + 50, INFO_W - 32, C_LINE_SOFT, 1)
+    label(x + 20, by + 64, "Notifications", C_TEXT_FAINT)
+    if toggle(x + 20, by + 80, st_get("pref_snd_msg", 1) > 0, "Message chime", C_BLUE) {
+        if pref_flip("pref_snd_msg") > 0 { snd_play("msg", time_now()) }
+    }
+    if toggle(x + 20, by + 110, st_get("pref_snd_online", 1) > 0, "Friend online chime", C_GREEN) {
+        if pref_flip("pref_snd_online") > 0 { snd_play("online", time_now()) }
+    }
+    if toggle(x + 20, by + 140, st_get("pref_share", 1) > 0, "Show me as online", C_VIOLET) { pref_flip("pref_share") }
+    u_tip(x + 20, by + 140, INFO_W - 40, 22, "Sends a small sealed heartbeat to your friends. Off: they never see you online")
+    # LingOS: require a USB security key to open Messenger (ui/seckey.ling)
+    akey_settings_button(x + 20, by + 176, INFO_W - 40)
+}
+
+fn draw_chat_shell() {
+    bind w = get_width()
+    bind h = get_height()
+    bind show_info = w >= 1040
+    bind info_w = sel(show_info, INFO_W, 0)
+    rail_draw(h)
+    list_draw(RAIL_W, h)
+    bind cx = RAIL_W + LIST_W
+    chat_draw(cx, w - cx - info_w, h)
+    if show_info { info_draw(w - INFO_W, h) }
+}

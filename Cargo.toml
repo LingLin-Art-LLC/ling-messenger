@@ -1,0 +1,39 @@
+[package]
+name = "ling-messenger"
+version = "0.2.0"
+edition = "2021"
+description = "ling-messenger: P2P end-to-end-encrypted chat core for LingOS -- identity, an authenticated handshake, and encrypted framing. no_std + alloc. The kernel embedder (ling-kernel/src/drivers/messenger.rs) does LAN discovery, UDP I/O, and the desktop UI."
+license = "LicenseRef-Ling-Harmony-1.0"
+include = ["src/**", "README.md", "LICENSE", "Cargo.toml"]
+
+[dependencies]
+# The same vetted crypto primitives ling-kernel's own in-kernel TLS 1.3
+# client already depends on (see its Cargo.toml) -- reused here, not
+# reinvented. This crate is NOT zero-dependency the way bring-browser and
+# horizon-browser are: those avoid deps because text/box layout doesn't
+# need any; a real E2E protocol legitimately needs audited primitives.
+ed25519-dalek = { version = "2.2", default-features = false, features = ["alloc"] }
+x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+hkdf = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+# Post-quantum leg of the hybrid identity (ML-DSA-87, FIPS 204) and session
+# handshake (ML-KEM-768, FIPS 203) -- see identity.rs/handshake.rs module
+# docs. Both are `#![no_std]` upstream; default-features off drops
+# `getrandom`/`pkcs8`, which this no_std kernel target can't use anyway (all
+# randomness here is caller-supplied seed bytes, same as the classical keys).
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
+ml-kem = { version = "0.3", default-features = false, features = ["alloc"] }
+sha3 = { version = "0.10", default-features = false }
+# Argon2id for the passphrase-wrapped identity seed (vault.rs); ling-kernel already
+# depends on this exact crate for its account passwords, so it adds nothing new.
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+# Only for its `TryRng`/`CryptoRng` traits -- ml-kem's encapsulation needs a
+# `CryptoRng` impl to feed its internal randomness; `handshake.rs`'s `SeedRng`
+# implements those traits over a deterministic HKDF stream from caller-seeded
+# bytes, matching this crate's existing "caller sources entropy once, all key
+# derivation from here is deterministic" pattern (see identity.rs's own doc).
+rand_core = { version = "0.10", default-features = false }
+
+[lib]
+name = "ling_messenger"

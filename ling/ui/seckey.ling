@@ -1,0 +1,398 @@
+# seckey.ling — optional USB security keys (FIDO2 / U2F) for opening Ling Messenger, on LingOS.
+#
+# When "Require a security key" is on, the vault (the password-wrapped master seed that every
+# identity key and the chat-history key derive from) is bound to a 32-byte app secret the LingOS
+# kernel keeps for this account (fs/appkeys.rs): the password handed to Argon2id is the messenger
+# password plus that secret. The kernel hands the secret out after a touch of any one of the
+# registered keys (key-bound with FIDO2 hmac-secret, or touch-gated with U2F), or -- unless strict
+# mode is on -- after the LingOS account password. The 24 recovery words always restore everything.
+#
+# Desktop builds have no os_appkey_* builtins: every call below sits behind akey_os().
+
+bind AK_APP = "messenger"
+bind AK_SEP = "|lingos-seckey:"
+
+fn akey_os() { return env_get("LINGOS", "") != "" }
+
+fn akey_on() {
+    if !akey_os() { return false }
+    if st_get("ak_on", 0 - 1) < 0 { akey_refresh() }
+    return st_get("ak_on", 0) > 0
+}
+
+fn akey_refresh() {
+    if !akey_os() { return 0 }
+    st_set("ak_avail", sel(os_appkey_available(), 1, 0))
+    st_set("ak_on", sel(os_appkey_enabled(AK_APP), 1, 0))
+    st_set("ak_keys", os_appkey_keys(AK_APP))
+    st_set("ak_strict", sel(os_appkey_strict(AK_APP), 1, 0))
+    return 0
+}
+
+fn akey_pw(pw) {
+    bind s = st_get("ak_s", "")
+    if s == "" { return pw }
+    return pw + AK_SEP + s
+}
+
+fn akey_forget() {
+    bind s = st_get("ak_s", "")
+    if s != "" { wipe(s) }
+    st_set("ak_s", "")
+    akey_cancel()
+    return 0
+}
+
+fn akey_job() { return st_get("ak_job", "") }
+fn akey_busy() { return akey_job() != "" }
+
+fn akey_cancel() {
+    if akey_busy() && akey_os() { os_appkey_cancel() }
+    st_set("ak_job", "")
+    return 0
+}
+
+fn akey_set_err(e) {
+    st_set("ak_err", e)
+    st_set("ak_job", "")
+    return 0
+}
+
+# kind: "unlock", "enable", "add" or "check"
+fn akey_start(kind, name) {
+    st_set("ak_err", "")
+    bind started = false
+    if kind == "unlock" { bind started = os_appkey_unlock_begin(AK_APP) }
+    if kind == "check" { bind started = os_appkey_check_begin(AK_APP) }
+    if kind == "enable" { bind started = os_appkey_add_begin(AK_APP, name, "") }
+    if kind == "add" { bind started = os_appkey_add_begin(AK_APP, name, st_get("ak_s", "")) }
+    if !started { return akey_set_err(os_appkey_error()) }
+    st_set("ak_job", kind)
+    st_set("ak_code", 2)
+    return 0
+}
+
+# 0 just finished, -1 failed, 1 still waiting, 2 nothing running
+fn akey_tick() {
+    if !akey_busy() { return 2 }
+    bind code = os_appkey_poll()
+    st_set("ak_code", code)
+    if code == 0 { return 0 }
+    if code < 0 {
+        akey_set_err(os_appkey_error())
+        return 0 - 1
+    }
+    return 1
+}
+
+fn akey_take_secret() {
+    bind s = os_appkey_secret(AK_APP)
+    if s != "" { st_set("ak_s", s) }
+    return s
+}
+
+fn akey_touch_box(x, y, w, accent) {
+    bind h = 96
+    fill_a(x, y, w, h, accent, 0.07)
+    outline(x, y, w, h, shade(accent, 0.3), 1)
+    fill(x, y, 3, h, accent)
+    icon_draw("shield", x + 22, y + 30, accent)
+    bind msg = os_appkey_message()
+    if msg == "" { bind msg = "Touch your security key" }
+    if st_get("ak_code", 1) == 2 { bind msg = "Plug in your security key" }
+    t_text(F_UI, 18, x + 50, y + 36, msg, C_TEXT_STRONG)
+    bind sub = "Any of your Messenger keys works. A fingerprint key may want your finger."
+    if os_appkey_test_build() { bind sub = "TEST kernel: touches are simulated." }
+    t_para(F_UI, 15, x + 50, y + 48, w - 66, 19, sub, C_TEXT_DIM)
+    if button(x + w - 108, y + 12, 96, 28, "Cancel", C_TEXT_DIM, "plain", true, false, "") || u_key("escape") {
+        akey_cancel()
+        st_set("ak_recover", 0)
+    }
+    return h
+}
+
+fn akey_join(l) {
+    bind out = ""
+    bind i = 0
+    while i < len(l) {
+        if i > 0 { bind out = out + ", " }
+        bind out = out + list_get(l, i)
+        bind i = i + 1
+    }
+    return out
+}
+
+# ── unlock screen ─────────────────────────────────────────────────────────
+
+# Open the vault: with a key secret, the bound password; a vault not bound yet (an interrupted
+# switch, or one restored since) opens with the bare password and is bound right away.
+fn akey_vault_open(pw) {
+    bind r = vault_open(vault_path(), akey_pw(pw))
+    if st_get("ak_s", "") == "" { return r }
+    bind err = match r {
+        ok(m) => "",
+        bad(e) => e,
+    }
+    if err != "Wrong password." { return r }
+    bind r2 = vault_open(vault_path(), pw)
+    match r2 {
+        ok(master) => akey_rebind(pw, master),
+        bad(e) => 0,
+    }
+    return r2
+}
+
+fn akey_rebind(pw, master) {
+    match vault_save(vault_path(), akey_pw(pw), master, kdf_m(), kdf_t()) {
+        ok(v) => toast("Vault bound to your security key"),
+        bad(e) => toast("Couldn't bind the vault to the key: " + e),
+    }
+    return 0
+}
+
+# The Unlock button: with a key required, start the touch first (the password stays in its field).
+fn akey_unlock_pressed() {
+    if !akey_on() { return false }
+    akey_start("unlock", "")
+    if st_get("ak_err", "") != "" { st_set("unlock_err", st_get("ak_err", "")) }
+    return true
+}
+
+# Drawn under the Unlock button. Returns the height used.
+fn akey_unlock_draw(x, y, w) {
+    if !akey_on() { return 0 }
+    if akey_job() == "unlock" {
+        bind r = akey_tick()
+        if r == 0 {
+            akey_take_secret()
+            job_queue("unlock", tf_get("unlock_pw"), "", "")
+            return 0
+        }
+        if r < 0 {
+            st_set("unlock_err", st_get("ak_err", ""))
+            return 0
+        }
+        return akey_touch_box(x, y, w, C_GREEN) + 12
+    }
+    if st_get("ak_recover", 0) > 0 { return akey_recover_draw(x, y, w) }
+    t_text(F_UI, 15, x, y + 16, "Messenger also needs one of your security keys.", C_TEXT_DIM)
+    if button(x, y + 28, w, 34, "Lost your key? Use password / recovery", C_TEXT_DIM, "plain", true, false, "") {
+        st_set("ak_recover", 1)
+        tf_clear("ak_acct")
+    }
+    return 72
+}
+
+fn akey_recover_draw(x, y, w) {
+    bind strict = st_get("ak_strict", 0) > 0
+    bind h = 0
+    if strict {
+        bind h = callout(x, y, w, C_ORANGE, "warn", "Strict mode: only your keys open the vault", "Lost every key? Your 24 recovery words restore your identity. Confirm with your LingOS account password: the keys are forgotten and you restore from the words.") + 14
+    } else {
+        t_para(F_UI, 15, x, y + 4, w, 19, "Your LingOS account password stands in for the key (once). Then your Messenger password above opens the vault as usual.", C_TEXT_DIM)
+        bind h = 50
+    }
+    bind fy = y + h + 14
+    bind r = labeled("ak_acct", x, fy, w - 172, 40, "LingOS account password", "", C_GREEN, "password")
+    bind label_go = sel(strict, "Forget keys", "Recover")
+    if button(x + w - 160, fy, 160, 40, label_go, sel(strict, C_ORANGE, C_GREEN), "primary", tf_get("ak_acct") != "", false, "") || list_get(r, 1) {
+        if strict {
+            if os_appkey_reset(AK_APP, tf_get("ak_acct")) {
+                tf_clear("ak_acct")
+                st_set("ak_recover", 0)
+                st_set("ak_on", 0 - 1)
+                go_screen("restore")
+                toast("Keys forgotten. Restore with your 24 recovery words.")
+            } else {
+                st_set("unlock_err", os_appkey_error())
+            }
+        } else if tf_get("unlock_pw") == "" {
+            st_set("unlock_err", "Enter your Messenger password first.")
+        } else if os_appkey_recover(AK_APP, tf_get("ak_acct")) {
+            tf_clear("ak_acct")
+            st_set("ak_recover", 0)
+            akey_take_secret()
+            job_queue("unlock", tf_get("unlock_pw"), "", "")
+        } else {
+            st_set("unlock_err", os_appkey_error())
+            st_set("tf_all", "ak_acct")
+        }
+    }
+    if button(x, fy + 52, 120, 30, "Back", C_TEXT_DIM, "plain", true, false, "back") { st_set("ak_recover", 0) }
+    return h + 112
+}
+
+# ── settings: the "Security keys" modal ───────────────────────────────────
+
+fn akey_settings_button(x, y, w) {
+    if !akey_os() { return 0 }
+    if button(x, y, w, 34, "Security keys", C_VIOLET, "plain", true, false, "") {
+        akey_refresh()
+        st_set("ak_err", "")
+        st_set("ak_off", 0)
+        tf_clear("ak_pw")
+        modal_open("keys")
+    }
+    return 44
+}
+
+fn modal_keys() {
+    bind inner = modal_card("SECURITY KEYS", C_VIOLET, 620, 440)
+    bind x = list_get(inner, 0)
+    bind y = list_get(inner, 1)
+    bind w = list_get(inner, 2)
+    if button(x + w - 120, y + 350, 120, 34, "Close", C_TEXT_DIM, "plain", !akey_busy(), false, "") { modal_close() }
+    if st_get("ak_avail", 0) < 1 {
+        t_para(F_UI, 16, x, y + 8, w, 20, "Sign in to a LingOS account with storage to use security keys here.", C_TEXT_DIM)
+        return 0
+    }
+    if akey_busy() {
+        bind r = akey_tick()
+        if r == 0 { akey_job_done() }
+        if r != 0 {
+            akey_touch_box(x, y + 4, w, C_VIOLET)
+            return 0
+        }
+    }
+    bind y = y + 6
+    if st_get("ak_on", 0) < 1 {
+        t_para(F_UI, 15, x, y, w, 19, "Require a USB security key (FIDO2 or U2F) to open Messenger: your identity keys and chat history stay sealed until you touch it. Your 24 recovery words still restore everything.", C_TEXT_DIM)
+        bind y = y + 84
+        bind osk = os_appkey_os_keys()
+        if len(osk) > 0 {
+            t_para(F_UI, 15, x, y - 12, w, 19, "Your sign-in keys: " + akey_join(osk) + ". Plug one in to add it here too.", C_TEXT_FAINT)
+            bind y = y + 34
+        }
+        bind r = labeled("ak_pw", x, y + 14, w - 196, 40, "Messenger password", "", C_VIOLET, "password")
+        if button(x + w - 184, y + 14, 184, 40, "Turn on + add key", C_VIOLET, "primary", tf_get("ak_pw") != "", false, "shield") || list_get(r, 1) {
+            st_set("ak_pending_pw", tf_get("ak_pw"))
+            akey_start("enable", "Security key")
+        }
+        akey_err_line(x, y + 76, w)
+        return 0
+    }
+    bind keys = st_get("ak_keys", [])
+    bind n = floor(len(keys) / 2)
+    bind i = 0
+    while i < n {
+        bind ry = y + i * 44
+        icon_draw("shield", x, ry + 14, C_VIOLET)
+        t_text(F_UI, 16, x + 24, ry + 16, list_get(keys, i * 2), C_TEXT_STRONG)
+        t_text(F_UI, 14, x + 24, ry + 34, list_get(keys, i * 2 + 1), C_TEXT_DIM)
+        hline(x, ry + 42, w, C_LINE_FAINT, 1)
+        if n > 1 {
+            if button(x + w - 86, ry + 6, 86, 28, "Remove", C_TEXT_DIM, "plain", true, false, "") {
+                if os_appkey_remove(AK_APP, i) {
+                    toast("Key removed")
+                } else {
+                    st_set("ak_err", os_appkey_error())
+                }
+                akey_refresh()
+            }
+        }
+        bind i = i + 1
+    }
+    bind y = y + n * 44 + 10
+    bind bw = floor((w - 24) / 3)
+    if button(x, y, bw, 34, "Add a key", C_VIOLET, "plain", st_get("ak_s", "") != "", false, "") { akey_start("add", "Security key " + num_str(n + 1)) }
+    if button(x + bw + 12, y, bw, 34, "Test a key", C_VIOLET, "plain", true, false, "") { akey_start("check", "") }
+    if button(x + 2 * (bw + 12), y, bw, 34, "Turn off", C_RED, "plain", st_get("ak_s", "") != "", false, "") { st_set("ak_off", 1) }
+    bind y = y + 50
+    if toggle(x, y, st_get("ak_strict", 0) > 0, "Strict: no account-password recovery", C_ORANGE) {
+        if os_appkey_set_strict(AK_APP, sel(st_get("ak_strict", 0) > 0, 0, 1), st_get("ak_s", "")) {
+            toast(sel(st_get("ak_strict", 0) > 0, "Account-password recovery is back on", "Strict: only your keys (or the 24 words) open Messenger"))
+        } else {
+            st_set("ak_err", os_appkey_error())
+        }
+        akey_refresh()
+    }
+    bind y = y + 34
+    if st_get("ak_off", 0) > 0 {
+        bind r = labeled("ak_pw", x, y + 14, w - 156, 40, "Messenger password to turn keys off", "", C_RED, "password")
+        if button(x + w - 144, y + 14, 144, 40, "Turn off", C_RED, "primary", tf_get("ak_pw") != "", false, "") || list_get(r, 1) { akey_disable(tf_get("ak_pw")) }
+        bind y = y + 62
+    } else {
+        t_para(F_UI, 14, x, y, w, 18, sel(st_get("ak_strict", 0) > 0, "Lost every key? Restore with your 24 recovery words.", "Lost your key? Your LingOS account password opens it; the 24 recovery words always restore it."), C_TEXT_FAINT)
+        bind y = y + 40
+    }
+    akey_err_line(x, y + 6, w)
+    return 0
+}
+
+fn akey_err_line(x, y, w) {
+    if st_get("ak_err", "") != "" { t_para(F_UI, 15, x, y + 4, w, 19, st_get("ak_err", ""), C_RED) }
+    return 0
+}
+
+fn akey_job_done() {
+    bind kind = akey_job()
+    st_set("ak_job", "")
+    bind mode = os_appkey_mode()
+    if kind == "enable" {
+        bind s = os_appkey_secret(AK_APP)
+        bind pw = st_get("ak_pending_pw", "")
+        st_set("ak_pending_pw", "")
+        if s == "" { return akey_set_err("The key was added but no secret came back; try again.") }
+        # the password must open the vault as it is now before it is bound
+        bind master = match vault_open(vault_path(), pw) {
+            ok(m) => m,
+            bad(e) => "",
+        }
+        bind err = "Wrong password."
+        if master != "" {
+            bind err = match vault_save(vault_path(), pw + AK_SEP + s, master, kdf_m(), kdf_t()) {
+                ok(v) => "",
+                bad(e) => e,
+            }
+            wipe(master)
+        }
+        if err != "" {
+            os_appkey_disable(AK_APP, s)
+            wipe(s)
+            akey_refresh()
+            return akey_set_err(err)
+        }
+        st_set("ak_s", s)
+        tf_clear("ak_pw")
+        akey_refresh()
+        toast("Security key required from now on (" + mode + ")")
+        return 0
+    }
+    if kind == "add" {
+        akey_refresh()
+        toast("Key added: " + mode)
+    }
+    if kind == "check" { toast("That key works: " + mode) }
+    return 0
+}
+
+fn akey_disable(pw) {
+    bind s = st_get("ak_s", "")
+    bind master = match vault_open(vault_path(), pw + AK_SEP + s) {
+        ok(m) => m,
+        bad(e) => "",
+    }
+    if master == "" { return akey_set_err("Wrong password.") }
+    bind err = match vault_save(vault_path(), pw, master, kdf_m(), kdf_t()) {
+        ok(v) => "",
+        bad(e) => e,
+    }
+    if err != "" {
+        wipe(master)
+        return akey_set_err(err)
+    }
+    if !os_appkey_disable(AK_APP, s) {
+        # keep the vault and the record in step: bind it again
+        vault_save(vault_path(), pw + AK_SEP + s, master, kdf_m(), kdf_t())
+        wipe(master)
+        return akey_set_err(os_appkey_error())
+    }
+    wipe(master)
+    wipe(s)
+    st_set("ak_s", "")
+    st_set("ak_off", 0)
+    tf_clear("ak_pw")
+    akey_refresh()
+    toast("Security keys turned off for Messenger")
+    return 0
+}

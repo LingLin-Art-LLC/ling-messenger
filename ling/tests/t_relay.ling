@@ -1,0 +1,146 @@
+# t_relay.ling — two peers that cannot reach each other (neither listens) talk through a relay, and the second
+# one comes online AFTER the first has sent, so delivery relies on the relay's replay buffer.
+#   ling run --interp ling/tests/t_relay.ling
+
+use "../core/params.ling"
+use "../core/identity.ling"
+use "../core/proto.ling"
+use "../core/store.ling"
+use "../core/net.ling"
+use "../core/relay.ling"
+
+bind RELAY_ADDR = "127.0.0.1:48490"
+
+fn check(name, cond) {
+    if cond {
+        print("PASS " + name)
+        st_add("passed", 1)
+    } else {
+        print("FAIL " + name)
+        st_add("failed", 1)
+    }
+    return cond
+}
+
+fn recv_or(h, ms) {
+    return match chan_recv_timeout(h, ms) {
+        ok(v) => v,
+        bad(e) => [],
+    }
+}
+
+fn relay_job(dir, stop) {
+    return relay_main(dir, RELAY_ADDR, stop, true)
+}
+
+fn wait_peers(ms) {
+    bind waited = 0
+    while net_peer_count() == 0 && waited < ms {
+        net_pump()
+        sleep_ms(50)
+        bind waited = waited + 50
+    }
+    return net_peer_count() > 0
+}
+
+# role "a" sends first and then stays; role "b" joins late, receives via replay and replies.
+fn peer_main(role, dir, to_main, inbox) {
+    make_dir(dir)
+    st_set("data_dir", dir)
+    sto_reset()
+    id_load(lw_xof("relay-" + role, ["00"], 32))
+    me_name_set(role)
+    chan_send(to_main, ["code", role, code_make(role)])
+    bind other = recv_or(inbox, 20000)
+    if len(other) != 2 { return ["fail", "no peer code"] }
+    bind pc = match code_parse(list_get(other, 1)) {
+        ok(p) => p,
+        bad(e) => [],
+    }
+    if len(pc) != 3 { return ["fail", "bad peer code"] }
+    bind fi = match fr_add(list_get(pc, 0), list_get(pc, 1), list_get(pc, 2), 1) {
+        ok(i) => i,
+        bad(e) => 0 - 1,
+    }
+    if fi < 0 { return ["fail", "fr_add"] }
+    bind fid = fr_field(fi, FR_FID)
+    if len(recv_or(inbox, 30000)) == 0 { return ["fail", "no go"] }
+    bind err = net_start("", [RELAY_ADDR])
+    if err != "" { return ["fail", "net_start: " + err] }
+    if !wait_peers(15000) { return ["fail", "never reached the relay"] }
+    if role == "a" {
+        bind mi = net_send_text(fi, "hello through the relay")
+        bind mid = list_get(list_get(msg_all(), mi), M_MID)
+        chan_send(to_main, ["sent", role])
+        # stay connected until B's late ack arrives
+        bind waited = 0
+        while waited < 40000 {
+            net_pump()
+            bind k = msg_find(fid, mid, 1)
+            if k >= 0 && list_get(list_get(msg_all(), k), M_STATE) >= 2 { return ["ok", "acked by late peer; online=" + str(net_friend_online(fi))] }
+            sleep_ms(50)
+            bind waited = waited + 50
+        }
+        return ["fail", "a: no ack"]
+    }
+    bind waited = 0
+    while waited < 30000 && len(msg_of(fid)) == 0 {
+        net_pump()
+        sleep_ms(50)
+        bind waited = waited + 50
+    }
+    if len(msg_of(fid)) == 0 { return ["fail", "b: nothing replayed"] }
+    bind txt = list_get(list_get(msg_of(fid), 0), M_TEXT)
+    # let the ack travel back before this peer exits
+    bind w = 0
+    while w < 3000 {
+        net_pump()
+        sleep_ms(50)
+        bind w = w + 50
+    }
+    return ["ok", "got: " + txt + "; online=" + str(net_friend_online(fi))]
+}
+
+bind run = do {
+    bind caps = ["keys", "fs", "p2p"]
+    bind stop = chan_new(2)
+    bind to_main = chan_new(8)
+    bind ina = chan_new(4)
+    bind inb = chan_new(4)
+    bind hr = thread_spawn("t_relay.ling", "relay_job", [".relay/relay", list_get(stop, 1)], caps)
+    bind ha = thread_spawn("t_relay.ling", "peer_main", ["a", ".relay/a", list_get(to_main, 0), list_get(ina, 1)], caps)
+    bind hb = thread_spawn("t_relay.ling", "peer_main", ["b", ".relay/b", list_get(to_main, 0), list_get(inb, 1)], caps)
+    check("spawned", match hr { ok(h) => true, bad(e) => false })
+
+    bind code_a = ""
+    bind code_b = ""
+    bind n = 0
+    while n < 2 {
+        bind m = recv_or(list_get(to_main, 1), 30000)
+        if len(m) == 3 {
+            if list_get(m, 1) == "a" { bind code_a = list_get(m, 2) } else { bind code_b = list_get(m, 2) }
+        }
+        bind n = n + 1
+    }
+    check("both codes", code_a != "" && code_b != "")
+    chan_send(list_get(ina, 0), ["code", code_b])
+    chan_send(list_get(inb, 0), ["code", code_a])
+    sleep_ms(1500)
+    chan_send(list_get(ina, 0), ["go"])
+    bind sent = recv_or(list_get(to_main, 1), 40000)
+    check("a sent while b is offline", len(sent) == 2 && list_get(sent, 0) == "sent")
+    sleep_ms(2000)
+    chan_send(list_get(inb, 0), ["go"])
+
+    bind ra = match thread_join(match ha { ok(h) => h, bad(e) => "" }) { ok(v) => v, bad(e) => ["fail", e] }
+    bind rb = match thread_join(match hb { ok(h) => h, bad(e) => "" }) { ok(v) => v, bad(e) => ["fail", e] }
+    chan_send(list_get(stop, 0), ["stop"])
+    println("a: ", list_get(ra, 0), " ", list_get(ra, 1))
+    println("b: ", list_get(rb, 0), " ", list_get(rb, 1))
+    check("b received the replayed message", list_get(rb, 0) == "ok" && str_find(list_get(rb, 1), "hello through the relay") >= 0)
+    check("live heartbeat crossed the relay (a sees b online)", str_find(list_get(ra, 1), "online=true") >= 0)
+    check("relay never replays heartbeats (b does not see a online)", str_find(list_get(rb, 1), "online=false") >= 0)
+    check("a received b's ack through the relay", list_get(ra, 0) == "ok")
+    println("passed ", st_get("passed", 0), ", failed ", st_get("failed", 0))
+    if st_get("failed", 0) > 0 { println("FAIL t_relay") } else { println("PASS t_relay") }
+}

@@ -1,0 +1,196 @@
+# relay.ling (core) — the relay loop: a node with no identity keys and no contacts that carries sealed envelopes.
+#
+# Two people behind home routers cannot dial each other, so both dial a relay on a machine with a reachable
+# port. The relay floods each envelope to every other connected peer, and keeps the most recent ones for a few
+# days so a friend who was offline gets them on reconnect (the receiver de-duplicates by message id and
+# acknowledges). It cannot read, forge or alter anything: envelopes are sealed to the recipient and signed
+# by the sender. What it does see is metadata: peer IP addresses, envelope sizes and routing tags.
+
+use "params.ling"
+
+bind RELAY_KEEP = 400
+bind RELAY_REPLAY = 150
+bind RELAY_TTL = 259200
+bind RELAY_MIN = 8800
+bind RELAY_MAX = 24000
+bind RELAY_BURST = 90
+
+fn rl_log(msg) {
+    println("[relay] ", msg)
+}
+
+# Run forever (or until `stop_chan` receives something, when one is given: "" runs unattended).
+# → "" on a clean stop, else the error that prevented the start.
+fn relay_main(data_dir, listen, stop_chan, quiet) {
+    make_dir(data_dir)
+    # a stable identity: the seed list pins this key, so clients can tell the real relay from an impostor
+    bind idfile = data_dir + "/relay_identity.hex"
+    if !file_exists(idfile) { file_write_hex(idfile, lw_random(32)) }
+    bind idseed = match file_read_hex(idfile) {
+        ok(v) => v,
+        bad(e) => "",
+    }
+    if hex_len(idseed) != 32 { return idfile + " is not a 32-byte identity seed" }
+    bind cfg = [["magic_hex", LM_MAGIC], ["network", LM_NETWORK], ["data_dir", data_dir + "/net"], ["listen", listen], ["max_inbound", 512], ["max_outbound", 0], ["identity_seed_hex", idseed], ["ephemeral_outbound", false]]
+    bind net = match p2p_start(cfg, "") {
+        ok(h) => h,
+        bad(e) => "",
+    }
+    if net == "" { return "could not start the network on " + listen }
+    if !quiet { rl_log("listening on " + p2p_local_addr(net) + "  (open this TCP port in your firewall / router)") }
+    # kept = list of [hash8, time, envelope]; seen = recent hashes (per-peer envelope counts live in the st store)
+    bind kept = []
+    bind seen = []
+    bind t_last = epoch_now()
+    bind t_report = t_last
+    bind relayed = 0
+    bind running = true
+    while running {
+        bind evs = p2p_poll(net, 64, 100)
+        bind i = 0
+        while i < len(evs) {
+            bind ev = list_get(evs, i)
+            bind kind = list_get(ev, 0)
+            if kind == "message" && list_get(ev, 2) == K_PRES {
+                bind seen = match try(rl_presence, list_get(ev, 3), list_get(ev, 1), net, seen) {
+                    ok(v) => v,
+                    bad(e) => seen,
+                }
+                rl_count(list_get(ev, 1), net)
+            } else if kind == "message" && list_get(ev, 2) == K_MSG {
+                bind peer = list_get(ev, 1)
+                bind env = list_get(ev, 3)
+                bind r = match try(rl_accept, env, peer, net, kept, seen) {
+                    ok(v) => v,
+                    bad(e) => [kept, seen, 0],
+                }
+                bind kept = list_get(r, 0)
+                bind seen = list_get(r, 1)
+                bind relayed = relayed + list_get(r, 2)
+                rl_count(peer, net)
+            } else if kind == "connected" {
+                rl_replay(net, list_get(ev, 1), kept)
+                if !quiet { rl_log("peer " + num_str(list_get(ev, 1)) + " connected from " + list_get(ev, 2)) }
+            }
+            bind i = i + 1
+        }
+        bind now = epoch_now()
+        if now - t_last >= 60 {
+            bind t_last = now
+            rl_reset()
+            bind kept = rl_expire(kept, now)
+        }
+        if !quiet && now - t_report >= 300 {
+            bind t_report = now
+            rl_log("peers " + num_str(len(p2p_peers(net))) + ", holding " + num_str(len(kept)) + " envelopes, relayed " + num_str(relayed))
+        }
+        if stop_chan != "" {
+            match chan_try_recv(stop_chan) {
+                ok(v) => rl_stop(),
+                bad(e) => 0,
+            }
+            if st_get("rl_stop", 0) > 0 { bind running = false }
+        }
+    }
+    p2p_shutdown(net)
+    return ""
+}
+
+fn rl_stop() {
+    st_set("rl_stop", 1)
+    return 0
+}
+
+# Per-peer envelope rate limit: a peer sending more than RELAY_BURST per minute is penalised.
+fn rl_count(peer, net) {
+    bind key = "rl_c:" + num_str(peer)
+    bind n = st_get(key, 0) + 1
+    if n == 1 { st_lpush("rl_keys", key) }
+    st_set(key, n)
+    if n == RELAY_BURST + 1 { p2p_misbehaving(net, peer, 30, "envelope flood") }
+    return n
+}
+
+fn rl_reset() {
+    bind i = 0
+    while i < st_llen("rl_keys") {
+        st_set(st_lget("rl_keys", i), 0)
+        bind i = i + 1
+    }
+    st_lclear("rl_keys")
+    return 0
+}
+
+fn rl_expire(kept, now) {
+    bind out = []
+    bind i = 0
+    while i < len(kept) {
+        bind k = list_get(kept, i)
+        if now - list_get(k, 1) < RELAY_TTL { bind out = list_push(out, k) }
+        bind i = i + 1
+    }
+    return out
+}
+
+# → [kept, seen, forwarded(0|1)]
+fn rl_accept(env, peer, net, kept, seen) {
+    bind n = hex_len(env)
+    if n < RELAY_MIN || n > RELAY_MAX {
+        p2p_misbehaving(net, peer, 20, "malformed envelope")
+        return [kept, seen, 0]
+    }
+    bind h = hex_slice(lw_h256("LM1/seen", [env]), 0, 8)
+    bind i = 0
+    while i < len(seen) {
+        if list_get(seen, i) == h { return [kept, seen, 0] }
+        bind i = i + 1
+    }
+    bind seen = list_push(seen, h)
+    if len(seen) > 4096 { bind seen = rl_tail(seen, 3072) }
+    bind kept = list_push(kept, [h, epoch_now(), env])
+    if len(kept) > RELAY_KEEP { bind kept = rl_tail(kept, RELAY_KEEP) }
+    p2p_broadcast(net, K_MSG, env, peer)
+    return [kept, seen, 1]
+}
+
+# Presence heartbeats are only forwarded (once): never stored, never replayed to a newcomer. → seen
+fn rl_presence(env, peer, net, seen) {
+    bind n = hex_len(env)
+    if n < RELAY_MIN || n > RELAY_MAX {
+        p2p_misbehaving(net, peer, 20, "malformed envelope")
+        return seen
+    }
+    bind h = hex_slice(lw_h256("LM1/seen", [env]), 0, 8)
+    bind i = 0
+    while i < len(seen) {
+        if list_get(seen, i) == h { return seen }
+        bind i = i + 1
+    }
+    bind seen = list_push(seen, h)
+    if len(seen) > 4096 { bind seen = rl_tail(seen, 3072) }
+    p2p_broadcast(net, K_PRES, env, peer)
+    return seen
+}
+
+fn rl_tail(l, n) {
+    bind out = []
+    bind i = len(l) - n
+    if i < 0 { bind i = 0 }
+    while i < len(l) {
+        bind out = list_push(out, list_get(l, i))
+        bind i = i + 1
+    }
+    return out
+}
+
+# Offer a newly connected peer the recent envelopes (it keeps what is addressed to it, ignores the rest).
+fn rl_replay(net, peer, kept) {
+    bind from = len(kept) - RELAY_REPLAY
+    if from < 0 { bind from = 0 }
+    bind i = from
+    while i < len(kept) {
+        p2p_send(net, peer, K_MSG, list_get(list_get(kept, i), 2))
+        bind i = i + 1
+    }
+    return 0
+}

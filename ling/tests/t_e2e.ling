@@ -1,0 +1,144 @@
+# t_e2e.ling — two peers (separate isolates, separate identities) talk over a real loopback LWP-1 link:
+# contact codes are exchanged, A -> B is delivered, decrypted, verified and acknowledged, B -> A replies.
+#   ling run --interp ling/tests/t_e2e.ling
+
+use "../core/params.ling"
+use "../core/identity.ling"
+use "../core/proto.ling"
+use "../core/store.ling"
+use "../core/net.ling"
+
+fn check(name, cond) {
+    if cond {
+        print("PASS " + name)
+        st_add("passed", 1)
+    } else {
+        print("FAIL " + name)
+        st_add("failed", 1)
+    }
+    return cond
+}
+
+fn recv_or(h, ms) {
+    return match chan_recv_timeout(h, ms) {
+        ok(v) => v,
+        bad(e) => [],
+    }
+}
+
+# Pump the network until `done()` or ms elapse.
+fn pump_until(kind, fid, mid, ms) {
+    bind waited = 0
+    while waited < ms {
+        net_pump()
+        if kind == "state2" && msg_find(fid, mid, 1) >= 0 {
+            bind m = list_get(msg_all(), msg_find(fid, mid, 1))
+            if list_get(m, M_STATE) >= 2 { return true }
+        }
+        if kind == "recv" && len(msg_of(fid)) > 0 { return true }
+        sleep_ms(25)
+        bind waited = waited + 25
+    }
+    return false
+}
+
+# One peer. role "a" listens and sends first; role "b" dials a and replies.
+fn peer_main(role, dir, listen, dial, to_main, inbox) {
+    make_dir(dir)
+    st_set("data_dir", dir)
+    sto_reset()
+    id_load(lw_xof("e2e-" + role, ["00"], 32))
+    me_name_set(role)
+    chan_send(to_main, ["code", role, code_make(role)])
+    bind other = recv_or(inbox, 20000)
+    if len(other) != 2 { return ["fail", "no peer code"] }
+    bind pc = match code_parse(list_get(other, 1)) {
+        ok(p) => p,
+        bad(e) => [],
+    }
+    if len(pc) != 3 { return ["fail", "bad peer code"] }
+    bind fi = match fr_add(list_get(pc, 0), list_get(pc, 1), list_get(pc, 2), 1) {
+        ok(i) => i,
+        bad(e) => 0 - 1,
+    }
+    if fi < 0 { return ["fail", "fr_add"] }
+    bind fid = fr_field(fi, FR_FID)
+    bind err = net_start(listen, if dial == "" { [] } else { [dial] })
+    if err != "" { return ["fail", "net_start: " + err] }
+    chan_send(to_main, ["ready", role])
+    if len(recv_or(inbox, 20000)) == 0 { return ["fail", "no go"] }
+    if role == "a" {
+        # wait for the link, then send
+        bind waited = 0
+        while net_peer_count() == 0 && waited < 15000 {
+            net_pump()
+            sleep_ms(50)
+            bind waited = waited + 50
+        }
+        if net_peer_count() == 0 { return ["fail", "no peer connected"] }
+        bind mi = net_send_text(fi, "hello from a 灵")
+        bind m = list_get(msg_all(), mi)
+        bind acked = pump_until("state2", fid, list_get(m, M_MID), 20000)
+        if !acked { return ["fail", "a: no ack"] }
+        bind got = pump_until("recv", fid, "", 20000)
+        bind reply = list_get(msg_of(fid), len(msg_of(fid)) - 1)
+        return ["ok", "acked; reply=" + list_get(reply, M_TEXT) + "; online=" + str(net_friend_online(fi))]
+    }
+    bind got = pump_until("recv", fid, "", 25000)
+    if !got { return ["fail", "b: nothing received"] }
+    bind m1 = list_get(msg_of(fid), 0)
+    if list_get(m1, M_TEXT) != "hello from a 灵" { return ["fail", "b: wrong text " + list_get(m1, M_TEXT)] }
+    net_send_text(fi, "reply from b")
+    # stay up long enough for the reply to be flushed and acknowledged
+    bind w = 0
+    while w < 4000 {
+        net_pump()
+        sleep_ms(50)
+        bind w = w + 50
+    }
+    return ["ok", "got " + list_get(m1, M_TEXT) + "; online=" + str(net_friend_online(fi))]
+}
+
+bind run = do {
+    bind to_main = chan_new(8)
+    bind ina = chan_new(4)
+    bind inb = chan_new(4)
+    bind caps = ["keys", "fs", "p2p"]
+    bind ha = thread_spawn("t_e2e.ling", "peer_main", ["a", ".e2e/a", "127.0.0.1:48480", "", list_get(to_main, 0), list_get(ina, 1)], caps)
+    bind hb = thread_spawn("t_e2e.ling", "peer_main", ["b", ".e2e/b", "", "127.0.0.1:48480", list_get(to_main, 0), list_get(inb, 1)], caps)
+    check("spawn a", match ha { ok(h) => true, bad(e) => false })
+    check("spawn b", match hb { ok(h) => true, bad(e) => false })
+
+    bind code_a = ""
+    bind code_b = ""
+    bind n = 0
+    while n < 2 {
+        bind m = recv_or(list_get(to_main, 1), 30000)
+        if len(m) == 3 {
+            if list_get(m, 1) == "a" { bind code_a = list_get(m, 2) } else { bind code_b = list_get(m, 2) }
+        }
+        bind n = n + 1
+    }
+    check("both codes", code_a != "" && code_b != "")
+    chan_send(list_get(ina, 0), ["code", code_b])
+    chan_send(list_get(inb, 0), ["code", code_a])
+    bind r = 0
+    while r < 2 {
+        recv_or(list_get(to_main, 1), 30000)
+        bind r = r + 1
+    }
+    chan_send(list_get(ina, 0), ["go"])
+    chan_send(list_get(inb, 0), ["go"])
+
+    bind ra = match thread_join(match ha { ok(h) => h, bad(e) => "" }) { ok(v) => v, bad(e) => ["fail", e] }
+    bind rb = match thread_join(match hb { ok(h) => h, bad(e) => "" }) { ok(v) => v, bad(e) => ["fail", e] }
+    println("a: ", list_get(ra, 0), " ", list_get(ra, 1))
+    println("b: ", list_get(rb, 0), " ", list_get(rb, 1))
+    check("a delivered + acked", list_get(ra, 0) == "ok")
+    check("b received + decrypted", list_get(rb, 0) == "ok")
+    check("a got b's reply", str_find(list_get(ra, 1), "reply=reply from b") >= 0)
+    check("a saw b online (presence)", str_find(list_get(ra, 1), "online=true") >= 0)
+    check("b saw a online (presence)", str_find(list_get(rb, 1), "online=true") >= 0)
+    println("passed ", st_get("passed", 0), ", failed ", st_get("failed", 0))
+    if st_get("failed", 0) > 0 { println("FAIL t_e2e") } else { println("PASS t_e2e") }
+}

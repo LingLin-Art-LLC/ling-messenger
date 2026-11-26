@@ -1,0 +1,502 @@
+# app.ling — screens (welcome, create, recovery phrase, restore, unlock), modals, account jobs, frame router.
+
+use "../core/params.ling"
+use "../core/identity.ling"
+use "../core/proto.ling"
+use "../core/store.ling"
+use "../core/net.ling"
+use "theme.ling"
+use "gfx.ling"
+use "input.ling"
+use "widgets.ling"
+use "icons.ling"
+use "snd.ling"
+use "chat.ling"
+use "seckey.ling"
+
+bind KDF_M = 262144
+bind KDF_T = 3
+
+fn screen() { return st_get("screen", "choose") }
+fn go_screen(s) {
+    st_set("screen", s)
+    st_set("ob_err", "")
+    focus_next_frame()
+}
+
+fn vault_path() { return st_get("data_dir", ".") + "/vault.lm" }
+
+fn kdf_m() { return st_get("kdf_m", KDF_M) }
+fn kdf_t() { return st_get("kdf_t", KDF_T) }
+
+# ── account jobs ──────────────────────────────────────────────────────────
+# Argon2id takes a second or so, so a job is queued, one frame of "working" is drawn, then it runs.
+
+fn job_queue(kind, a, b, c) {
+    st_set("job", [kind, a, b, c])
+    st_set("job_ready", 0)
+}
+
+fn job_busy() { return st_has("job") > 0 && len(st_get("job", [])) > 0 }
+
+fn job_step() {
+    if !job_busy() { return () }
+    if st_get("job_ready", 0) < 1 {
+        st_set("job_ready", 1)
+        return ()
+    }
+    bind j = st_get("job", [])
+    st_set("job", [])
+    bind kind = list_get(j, 0)
+    if kind == "create" { job_create(list_get(j, 1), list_get(j, 2)) }
+    if kind == "restore" { job_restore(list_get(j, 1), list_get(j, 2), list_get(j, 3)) }
+    if kind == "unlock" { job_unlock(list_get(j, 1)) }
+}
+
+fn enter_main() {
+    sto_save()
+    st_set("open_fid", "")
+    st_set("screen", "main")
+    bind err = net_start(st_get("listen", "0.0.0.0:" + num_str(LM_PORT)), st_get("cli_peers", []))
+    if err != "" { st_set("net_err", err) }
+    focus_next_frame()
+}
+
+fn finish_account(master, name, pw) {
+    bind r = vault_save(vault_path(), pw, master, kdf_m(), kdf_t())
+    match r {
+        ok(v) => 0,
+        bad(e) => st_set("ob_err", e),
+    }
+    if st_get("ob_err", "") != "" { return false }
+    if !id_load(master) {
+        st_set("ob_err", "Couldn't derive keys.")
+        return false
+    }
+    sto_reset()
+    me_name_set(name)
+    return true
+}
+
+fn job_create(name, pw) {
+    bind master = lw_random(32)
+    if finish_account(master, name, pw) {
+        st_set("ob_words", lw_mnemonic_from(master))
+        st_set("ob_saved", 0)
+        go_screen("words")
+    }
+    wipe(master)
+}
+
+fn job_restore(words, name, pw) {
+    match lw_mnemonic_to(words) {
+        ok(master) => restore_with(master, name, pw),
+        bad(e) => st_set("ob_err", "Those words don't form a valid recovery phrase: " + e),
+    }
+}
+
+fn restore_with(master, name, pw) {
+    if finish_account(master, name, pw) { enter_main() }
+}
+
+fn job_unlock(pw) {
+    # with a security key required on LingOS: the password plus the key secret (ui/seckey.ling)
+    bind r = akey_vault_open(pw)
+    match r {
+        ok(master) => unlock_with(master),
+        bad(e) => st_set("unlock_err", e),
+    }
+}
+
+fn unlock_with(master) {
+    if !id_load(master) {
+        st_set("unlock_err", "Couldn't derive keys.")
+        return 0
+    }
+    wipe(master)
+    match sto_load() {
+        ok(v) => 0,
+        bad(e) => st_set("unlock_err", e),
+    }
+    st_set("unlock_err_chat", st_get("unlock_err", ""))
+    st_set("unlock_err", "")
+    tf_clear("unlock_pw")
+    enter_main()
+}
+
+fn app_lock() {
+    akey_forget()
+    sto_flush()
+    net_stop()
+    id_drop()
+    sto_reset()
+    st_set("open_fid", "")
+    tf_clear("compose")
+    tf_clear("unlock_pw")
+    st_set("unlock_err", "")
+    st_set("modal", "")
+    go_screen("unlock")
+}
+
+# ── layout for the pre-login screens ──────────────────────────────────────
+
+fn brand_panel() {
+    bind w = get_width()
+    bind h = get_height()
+    bind lw = max(420, floor(w * 40 / 100))
+    fill(0, 0, lw, h, C_SIDE)
+    vline(lw, 0, h, C_LINE_SOFT, 1)
+    cross(lw - 7, 0, 6, h, C_LINE_SOFT, 3, 0.5)
+    # a slow rotating lattice of squares in the ROYGBIV colours
+    bind t = u_now()
+    bind cx = floor(lw / 2)
+    bind cy = floor(h / 2) - 20
+    bind i = 0
+    while i < 7 {
+        bind a = t * 0.25 + i * 0.9
+        bind r = 40 + i * 22
+        bind px = cx + round(r * cos(a))
+        bind py = cy + round(r * sin(a))
+        bind s = 18 + i * 3
+        bind c = roygbiv(i)
+        fill_a(px - floor(s / 2), py - floor(s / 2), s, s, c, 0.08)
+        cross(px - floor(s / 2), py - floor(s / 2), s, s, c, 3, 0.5)
+        outline(px - floor(s / 2), py - floor(s / 2), s, s, c, 0.9)
+        bind i = i + 1
+    }
+    tile_word(cx - floor(tile_word_w(34, "LM") / 2), cy - 17, 34, "LM", C_TEXT_STRONG, false)
+    tile_word(48, 48, 22, "LING", C_GREEN, false)
+    t_text_sp(F_HEAD, 18, 48, 110, "MESSENGER", C_TEXT_STRONG, 3)
+    t_para(F_UI, 17, 48, h - 150, lw - 96, 22, "End-to-end encrypted. Post-quantum. Peer to peer: your keys never leave this computer.", C_TEXT_DIM)
+    label(48, h - 40, "LM1 · ML-DSA-87 · ML-KEM-1024 · XChaCha20-Poly1305", C_TEXT_FAINT)
+    bind rx = lw + 64
+    return [rx, min(560, w - rx - 64)]
+}
+
+fn err_line(x, y, msg) {
+    if msg != "" { t_text(F_UI, 16, x, y, msg, C_RED) }
+}
+
+fn spinner_line(x, y, msg) {
+    spinner(x + 10, y - 5, 9, u_now(), C_GREEN)
+    t_text(F_UI, 17, x + 30, y, msg, C_TEXT_DIM)
+}
+
+fn choose_draw() {
+    bind col = brand_panel()
+    bind x = list_get(col, 0)
+    bind w = list_get(col, 1)
+    bind y = heading(x, floor(get_height() / 2) - 190, "Welcome", "Set up private messaging on this computer.") + 24
+    bind k = 0
+    while k < 2 {
+        bind accent = sel(k == 0, C_GREEN, C_BLUE)
+        bind word = sel(k == 0, "CREATE", "RESTORE")
+        bind title = sel(k == 0, "New identity", "From a recovery phrase")
+        bind body = sel(k == 0, "Generate fresh keys and a 24-word recovery phrase.", "Rebuild your identity from its 24 words.")
+        bind hot = u_hover(x, y, w, 112)
+        fill(x, y, w, 112, sel(hot, C_ROW_HOVER, C_PANEL))
+        if hot { hatch(x + w - 120, y + 1, 119, 110, accent, true, 3, 0.18) }
+        outline(x, y, w, 112, sel(hot, accent, C_LINE_SOFT), 1)
+        brackets(x - 1, y - 1, w + 2, 114, 10, accent, 1)
+        tile_word(x + 24, y + 22, 20, word, accent, hot)
+        t_text(F_UI, 20, x + 24, y + 72, title, C_TEXT_STRONG)
+        t_text(F_UI, 16, x + 24, y + 94, body, C_TEXT_DIM)
+        if hot && u_pressed() { go_screen(sel(k == 0, "create", "restore")) }
+        bind y = y + 134
+        bind k = k + 1
+    }
+}
+
+fn create_draw() {
+    bind col = brand_panel()
+    bind x = list_get(col, 0)
+    bind w = list_get(col, 1)
+    bind busy = job_busy()
+    bind y = floor(get_height() / 2) - 270
+    steps(x, y, ["Identity", "Phrase"], 0, C_GREEN)
+    bind y = heading(x, y + 56, "Create your identity", "Pick a display name and a password for this computer.") + 36
+    bind r0 = labeled("ob_name", x, y, w, 44, "Display name", "what friends will see", C_GREEN, "text")
+    bind y = y + 70
+    bind r1 = labeled("ob_pw", x, y, w, 44, "Password", "at least 10 characters", C_GREEN, "password")
+    bind y = y + 54
+    strength_meter(x, y, w, 8, tf_get("ob_pw"))
+    bind y = y + 44
+    bind r2 = labeled("ob_pw2", x, y, w, 44, "Confirm password", "type it again", C_GREEN, "password")
+    bind y = y + 64
+    bind pw = tf_get("ob_pw")
+    bind mismatch = tf_get("ob_pw2") != "" && tf_get("ob_pw2") != pw
+    if mismatch { t_text(F_UI, 16, x, y, "Passwords don't match.", C_RED) } else { err_line(x, y, st_get("ob_err", "")) }
+    bind y = y + 16
+    bind good = str_trim(tf_get("ob_name")) != "" && pw_strength(pw) >= 1 && pw == tf_get("ob_pw2") && !busy
+    bind submit = list_get(r0, 1) || list_get(r1, 1) || list_get(r2, 1)
+    bind bw = floor((w - 16) / 2)
+    if button(x, y, bw, 44, "Back", C_TEXT_DIM, "plain", !busy, false, "") || u_key("escape") { go_screen("choose") }
+    if (button(x + bw + 16, y, bw, 44, "Create", C_GREEN, "primary", good, false, "") || (submit && good)) {
+        u_eat("enter")
+        job_queue("create", tf_get("ob_name"), pw, "")
+    }
+    if busy { spinner_line(x, y + 76, "Deriving keys…") }
+}
+
+fn words_draw() {
+    bind col = brand_panel()
+    bind x = list_get(col, 0)
+    bind w = list_get(col, 1)
+    bind y = floor(get_height() / 2) - 300
+    steps(x, y, ["Identity", "Phrase"], 1, C_GREEN)
+    bind y = heading(x, y + 56, "Your recovery phrase", "These 24 words are the only way to restore your identity.") + 24
+    bind words = st_get("ob_words", [])
+    bind cw = floor(w / 3)
+    bind i = 0
+    while i < len(words) {
+        bind cx = x + (i % 3) * cw
+        bind cy = y + floor(i / 3) * 34
+        t_text(F_MONO, 16, cx, cy + 16, pad2(i + 1), C_TEXT_FAINT)
+        t_text(F_UI, 19, cx + 34, cy + 16, list_get(words, i), C_TEXT_STRONG)
+        bind i = i + 1
+    }
+    bind y = y + 8 * 34 + 14
+    if copy_btn(x, y, "Copy words", C_BLUE) { clip_copy(list_join(words, " "), "Recovery phrase") }
+    bind y = y + 52
+    bind y = y + callout(x, y, w, C_YELLOW, "info", "Write them down, offline", "Anyone with these words can become you. Nobody, including us, can recover them for you.") + 20
+    if toggle(x, y, st_get("ob_saved", 0) > 0, "I have written the phrase down", C_GREEN) { st_set("ob_saved", 1 - st_get("ob_saved", 0)) }
+    bind y = y + 44
+    if button(x, y, w, 44, "Continue", C_GREEN, "primary", st_get("ob_saved", 0) > 0, true, "") {
+        st_set("ob_words", [])
+        tf_clear("ob_name")
+        tf_clear("ob_pw")
+        tf_clear("ob_pw2")
+        enter_main()
+    }
+}
+
+fn restore_draw() {
+    bind col = brand_panel()
+    bind x = list_get(col, 0)
+    bind w = list_get(col, 1)
+    bind busy = job_busy()
+    bind y = heading(x, floor(get_height() / 2) - 250, "Restore identity", "Enter your 24 recovery words, a display name and a new password.") + 36
+    bind r0 = labeled("rs_words", x, y, w - 130, 44, "Recovery phrase", "word1 word2 … word24", C_BLUE, "msg")
+    if button(x + w - 118, y, 118, 44, "Paste", C_BLUE, "plain", true, false, "") { tf_set("rs_words", substr(clip_paste(), 0, 400)) }
+    bind y = y + 70
+    bind r1 = labeled("rs_name", x, y, w, 44, "Display name", "what friends will see", C_BLUE, "text")
+    bind y = y + 70
+    bind r2 = labeled("rs_pw", x, y, w, 44, "New password", "at least 10 characters", C_BLUE, "password")
+    bind y = y + 54
+    strength_meter(x, y, w, 8, tf_get("rs_pw"))
+    bind y = y + 40
+    err_line(x, y, st_get("ob_err", ""))
+    bind y = y + 16
+    bind words = tf_get("rs_words")
+    bind good = len(str_split(str_trim(words), " ")) >= 24 && str_trim(tf_get("rs_name")) != "" && pw_strength(tf_get("rs_pw")) >= 1 && !busy
+    bind bw = floor((w - 16) / 2)
+    if button(x, y, bw, 44, "Back", C_TEXT_DIM, "plain", !busy, false, "") || u_key("escape") { go_screen("choose") }
+    if (button(x + bw + 16, y, bw, 44, "Restore", C_BLUE, "primary", good, false, "") || (list_get(r2, 1) && good)) {
+        u_eat("enter")
+        job_queue("restore", words, tf_get("rs_name"), tf_get("rs_pw"))
+    }
+    if busy { spinner_line(x, y + 76, "Deriving keys…") }
+}
+
+fn unlock_draw() {
+    bind col = brand_panel()
+    bind x = list_get(col, 0)
+    bind w = list_get(col, 1)
+    bind busy = job_busy()
+    bind y = heading(x, floor(get_height() / 2) - 120, "Unlock", "Enter your password to open your chats.") + 36
+    bind r = labeled("unlock_pw", x, y, w, 48, "Password", "", C_GREEN, "password")
+    bind y = y + 64
+    err_line(x, y, st_get("unlock_err", ""))
+    bind y = y + 16
+    bind ok_to_go = tf_get("unlock_pw") != "" && !busy && !akey_busy()
+    if (button(x, y, w, 46, "Unlock", C_GREEN, "primary", ok_to_go, false, "unlock") || (list_get(r, 1) && ok_to_go)) {
+        u_eat("enter")
+        st_set("unlock_err", "")
+        if !akey_unlock_pressed() { job_queue("unlock", tf_get("unlock_pw"), "", "") }
+    }
+    if busy { spinner_line(x, y + 76, "Unlocking…") }
+    if !busy { akey_unlock_draw(x, y + 62, w) }
+}
+
+# ── modals ────────────────────────────────────────────────────────────────
+
+fn modal() { return st_get("modal", "") }
+fn modal_open(name) {
+    st_set("modal", name)
+    st_set("modal_err", "")
+    st_set("add_parsed", [])
+    tf_clear("peer_addr")
+    tf_clear("add_name")
+    if name == "peer" { focus_set("peer_addr") }
+    if name == "add" { focus_set("add_name") }
+}
+fn modal_close() {
+    akey_cancel()
+    st_set("modal", "")
+    st_set("add_parsed", [])
+    focus_set("compose")
+}
+
+# Dim the app and draw a centred, bracketed card; returns [x, y, w, h] of its interior.
+fn modal_card(title, col, w, h) {
+    bind sw = get_width()
+    bind sh = get_height()
+    fill_a(0, 0, sw, sh, 0, 0.72)
+    bind x = floor((sw - w) / 2)
+    bind y = floor((sh - h) / 2)
+    return panel(x, y, w, h, title, col)
+}
+
+fn modal_draw() {
+    bind m = modal()
+    if m == "" { return () }
+    if u_key("escape") {
+        modal_close()
+        return ()
+    }
+    if m == "add" { modal_add() }
+    if m == "peer" { modal_peer() }
+    if m == "remove" { modal_remove() }
+    if m == "keys" { modal_keys() }
+}
+
+fn modal_add() {
+    bind parsed = st_get("add_parsed", [])
+    bind inner = modal_card("ADD A CONTACT", C_GREEN, 620, sel(len(parsed) == 3, 470, 340))
+    bind x = list_get(inner, 0)
+    bind y = list_get(inner, 1)
+    bind w = list_get(inner, 2)
+    if len(parsed) != 3 {
+        t_para(F_UI, 16, x, y, w, 21, "Ask your friend to press Copy contact code and send it to you. Then paste it here.", C_TEXT_DIM)
+        if button(x, y + 56, w, 46, "Paste contact code from clipboard", C_GREEN, "primary", true, false, "copy") {
+            match code_parse(daw_clipboard_get()) {
+                ok(p) => st_set("add_parsed", p),
+                bad(e) => st_set("modal_err", e),
+            }
+            if len(st_get("add_parsed", [])) == 3 {
+                st_set("modal_err", "")
+                tf_set("add_name", list_get(st_get("add_parsed", []), 0))
+            }
+        }
+        err_line(x, y + 126, st_get("modal_err", ""))
+        if button(x, y + 156, floor((w - 16) / 2), 40, "Copy my code instead", C_BLUE, "plain", true, false, "") { clip_copy(code_make(me_name()), "Contact code") }
+        if button(x + floor((w - 16) / 2) + 16, y + 156, floor((w - 16) / 2), 40, "Cancel", C_TEXT_DIM, "plain", true, false, "") { modal_close() }
+        return ()
+    }
+    bind fid = id_fid(list_get(parsed, 1))
+    avatar(x, y, 72, fid)
+    label(x + 92, y + 14, "Fingerprint", C_TEXT_FAINT)
+    draw_fingerprint(x + 92, y + 46, 24, lw_id_fingerprint(list_get(parsed, 1)), C_TEXT_STRONG)
+    bind y = y + 96
+    bind r = labeled("add_name", x, y + 18, w, 44, "Name", "", C_GREEN, "text")
+    bind y = y + 84
+    label(x, y, "Safety number", C_TEXT_FAINT)
+    bind sn = safety_number(id_fid(id_pk()), fid)
+    bind k = 0
+    while k < 6 {
+        t_text(F_MONO, 24, x + k * 92, y + 30, list_get(sn, k), C_TEXT)
+        bind k = k + 1
+    }
+    bind y = y + 52
+    bind y = y + callout(x, y, w, C_YELLOW, "info", "Check it with them, out loud", "The fingerprint and safety number must match what they see. A mismatch means someone swapped the code.") + 18
+    err_line(x, y + 2, st_get("modal_err", ""))
+    bind bw = floor((w - 16) / 2)
+    bind add_it = button(x + bw + 16, y + 12, bw, 44, "Add contact", C_GREEN, "primary", true, false, "") || list_get(r, 1)
+    if add_it {
+        u_eat("enter")
+        match fr_add(tf_get("add_name"), list_get(parsed, 1), list_get(parsed, 2), net_wall()) {
+            ok(i) => added(i),
+            bad(e) => st_set("modal_err", e),
+        }
+    }
+    if button(x, y + 12, bw, 44, "Back", C_TEXT_DIM, "plain", true, false, "") { st_set("add_parsed", []) }
+}
+
+fn added(i) {
+    sto_save()
+    open_chat(fr_field(i, FR_FID))
+    modal_close()
+    toast("Contact added")
+}
+
+fn modal_peer() {
+    bind inner = modal_card("CONNECT TO A PEER", C_BLUE, 560, 330)
+    bind x = list_get(inner, 0)
+    bind y = list_get(inner, 1)
+    bind w = list_get(inner, 2)
+    t_para(F_UI, 16, x, y, w, 21, "Enter a relay or a friend's address as ip:port or host:port. On the same network use the address shown under Network. Across the internet, both of you connect to the same relay (see ling/relay.ling).", C_TEXT_DIM)
+    bind r = labeled("peer_addr", x, y + 92, w, 44, "Address", "ip:port", C_BLUE, "host")
+    err_line(x, y + 168, st_get("modal_err", ""))
+    bind bw = floor((w - 16) / 2)
+    if button(x, y + 186, bw, 44, "Cancel", C_TEXT_DIM, "plain", true, false, "") { modal_close() }
+    bind go = tf_get("peer_addr") != ""
+    if (button(x + bw + 16, y + 186, bw, 44, "Connect", C_BLUE, "primary", go, false, "") || (list_get(r, 1) && go)) {
+        u_eat("enter")
+        bind err = net_add_peer(tf_get("peer_addr"), st_get("listen", "0.0.0.0:" + num_str(LM_PORT)))
+        if err == "" {
+            modal_close()
+            toast("Connecting…")
+        } else {
+            st_set("modal_err", err)
+        }
+    }
+}
+
+fn modal_remove() {
+    bind fi = fr_index(open_fid())
+    if fi < 0 {
+        modal_close()
+        return ()
+    }
+    bind inner = modal_card("REMOVE CONTACT", C_RED, 520, 250)
+    bind x = list_get(inner, 0)
+    bind y = list_get(inner, 1)
+    bind w = list_get(inner, 2)
+    t_para(F_UI, 17, x, y, w, 22, "Remove " + fr_field(fi, FR_NAME) + " and delete this conversation from this computer? Their messages to you will be ignored until you add them again.", C_TEXT)
+    bind bw = floor((w - 16) / 2)
+    if button(x, y + 100, bw, 44, "Cancel", C_TEXT_DIM, "plain", true, false, "") { modal_close() }
+    if button(x + bw + 16, y + 100, bw, 44, "Remove", C_RED, "primary", true, false, "") {
+        fr_remove(fi)
+        st_set("open_fid", "")
+        sto_save()
+        modal_close()
+    }
+}
+
+# ── frame ─────────────────────────────────────────────────────────────────
+
+fn app_frame() {
+    job_step()
+    bind s = screen()
+    bind w = get_width()
+    bind h = get_height()
+    fill(0, 0, w, h, C_BG)
+    if s == "main" {
+        bind blocked = modal() != ""
+        bind mx = st_get("mx", 0)
+        bind my = st_get("my", 0)
+        bind mp = st_get("mp", 0)
+        if blocked {
+            st_set("mx", 0 - 1000)
+            st_set("my", 0 - 1000)
+            st_set("mp", 0)
+        }
+        draw_chat_shell()
+        if blocked {
+            st_set("mx", mx)
+            st_set("my", my)
+            st_set("mp", mp)
+            modal_draw()
+        }
+    } else if s == "choose" {
+        choose_draw()
+    } else if s == "create" {
+        create_draw()
+    } else if s == "words" {
+        words_draw()
+    } else if s == "restore" {
+        restore_draw()
+    } else {
+        unlock_draw()
+    }
+}

@@ -1,0 +1,17 @@
+/target/
+**/target/
+.claude/
+.demo/
+.shots/
+cache/
+dist/
+ling/cache/
+ling/tests/.e2e/
+ling/tests/.p2p_test/
+*.tmp
+keys/
+*.key
+relay-data/
+lm-relay-data/
+relay-data.log
+.ling-build/

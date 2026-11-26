@@ -1,0 +1,102 @@
+# t_seeds.ling — the signed seed list: a client with NO configured peers finds the relay through the list;
+# a list that pins the wrong relay identity is not trusted; a tampered list is ignored.
+# Needs the seed-authority secret (keys/seed-authority.key), so it only runs on the machine that holds it.
+#   ling run --interp ling/tests/t_seeds.ling
+
+use "../core/params.ling"
+use "../core/identity.ling"
+use "../core/net.ling"
+use "../core/relay.ling"
+
+bind ADDR = "127.0.0.1:48610"
+bind AUTH_KEY = "../../keys/seed-authority.key"
+
+fn check(name, cond) {
+    if cond {
+        print("PASS " + name)
+        st_add("passed", 1)
+    } else {
+        print("FAIL " + name)
+        st_add("failed", 1)
+    }
+    return cond
+}
+
+fn relay_job(dir, stop) {
+    return relay_main(dir, ADDR, stop, true)
+}
+
+fn hexfile(path) {
+    return match file_read_hex(path) {
+        ok(v) => v,
+        bad(e) => "",
+    }
+}
+
+fn pk_of(seed) {
+    return match lw_id_keypair(seed) {
+        ok(k) => lw_id_public(k),
+        bad(e) => "",
+    }
+}
+
+# A client whose data folder holds `list_hex` as its seed list and which has no other peers.
+fn client_job(dir, list_hex, wait_ms) {
+    make_dir(dir)
+    st_set("data_dir", dir)
+    file_write_hex(dir + "/seeds.lmseeds", list_hex)
+    bind err = net_start("", [])
+    if err != "" { return ["fail", err] }
+    bind waited = 0
+    while net_peer_count() == 0 && waited < wait_ms {
+        net_pump()
+        sleep_ms(50)
+        bind waited = waited + 50
+    }
+    bind n = net_peer_count()
+    net_stop()
+    return ["ok", n, net_seed_count()]
+}
+
+bind run = do {
+    bind auth = hexfile(AUTH_KEY)
+    if hex_len(auth) != 32 {
+        println("SKIP t_seeds: no seed-authority key at ", AUTH_KEY)
+    } else {
+        bind caps = ["keys", "fs", "p2p"]
+        bind stop = chan_new(2)
+        bind rdir = ".seeds/relay"
+        make_dir(rdir)
+        file_write_hex(rdir + "/relay_identity.hex", lw_xof("seeds-test-relay", ["00"], 32))
+        bind relay_pk = pk_of(hexfile(rdir + "/relay_identity.hex"))
+        bind wrong_pk = pk_of(lw_xof("some-other-relay", ["00"], 32))
+        bind good = p2p_seeds_sign(LM_NETWORK, floor(epoch_now()), [[ADDR, relay_pk]], auth)
+        bind wrong = p2p_seeds_sign(LM_NETWORK, floor(epoch_now()), [[ADDR, wrong_pk]], auth)
+        check("authority key matches the build", pk_of(auth) == LM_AUTHORITY_HEX)
+
+        # tampered / foreign lists are rejected by the verifier
+        bind flip = if substr(good, 40, 1) == "0" { "1" } else { "0" }
+        bind tampered = substr(good, 0, 40) + flip + substr(good, 41, str_len(good) - 41)
+        check("good list verifies", net_seeds_issued(good) > 0)
+        check("tampered list rejected", net_seeds_issued(tampered) < 0)
+        bind stranger = p2p_seeds_sign(LM_NETWORK, floor(epoch_now()), [[ADDR, relay_pk]], lw_random(32))
+        check("list from another authority rejected", net_seeds_issued(stranger) < 0)
+        bind other_net = p2p_seeds_sign(LM_NETWORK + 1, floor(epoch_now()), [[ADDR, relay_pk]], auth)
+        check("list for another network rejected", net_seeds_issued(other_net) < 0)
+
+        bind hr = thread_spawn("t_seeds.ling", "relay_job", [rdir, list_get(stop, 1)], caps)
+        sleep_ms(1500)
+        bind h1 = thread_spawn("t_seeds.ling", "client_job", [".seeds/c1", good, 15000], caps)
+        bind h2 = thread_spawn("t_seeds.ling", "client_job", [".seeds/c2", wrong, 7000], caps)
+        bind r1 = match thread_join(match h1 { ok(h) => h, bad(e) => "" }) { ok(v) => v, bad(e) => ["fail", e] }
+        bind r2 = match thread_join(match h2 { ok(h) => h, bad(e) => "" }) { ok(v) => v, bad(e) => ["fail", e] }
+        chan_send(list_get(stop, 0), ["stop"])
+        println("c1: ", r1)
+        println("c2: ", r2)
+        check("client finds the relay through the signed list alone", list_get(r1, 0) == "ok" && list_get(r1, 1) > 0)
+        check("client loaded 1 seed", list_get(r1, 2) == 1)
+        check("wrong pinned identity is not trusted (no connection)", list_get(r2, 0) == "ok" && list_get(r2, 1) == 0)
+        println("passed ", st_get("passed", 0), ", failed ", st_get("failed", 0))
+        if st_get("failed", 0) > 0 { println("FAIL t_seeds") } else { println("PASS t_seeds") }
+    }
+}
