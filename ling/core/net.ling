@@ -184,8 +184,8 @@ fn net_stop() {
 # Add a peer address ("ip:port") and reconnect. → "" or error.
 fn net_add_peer(addr, listen) {
     bind a = str_trim(addr)
-    if a == "" { return "Enter an address like 192.168.1.20:4848." }
-    if net_last_colon(a) < 1 { return "Use ip:port, for example 192.168.1.20:4848." }
+    if a == "" { return "Enter an address like 192.0.2.10:4848." }
+    if net_last_colon(a) < 1 { return "Use ip:port, for example 192.0.2.10:4848." }
     bind peers = net_saved_peers()
     bind have = false
     bind i = 0

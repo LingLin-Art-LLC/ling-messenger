@@ -77,7 +77,7 @@ fn demo_setup(screen_name) {
     demo_msg(a, 1, t + 431, 2, "checking… yes, matches. marking you verified")
     demo_msg(a, 0, t + 440, 2, "perfect. no servers, no accounts, and a post-quantum handshake underneath")
     demo_msg(a, 1, t + 470, 1, "sending you the lan address now")
-    demo_msg(a, 1, t + 472, 0, "192.168.1.20:4848")
+    demo_msg(a, 1, t + 472, 0, "192.0.2.10:4848")
     demo_msg(b, 0, t - 3600, 2, "are we still on for friday?")
     demo_msg(c, 1, t - 7200, 2, "thanks again for the recipe 灵")
     fr_set_field(a, FR_VERIFIED, 1)
